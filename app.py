@@ -1,79 +1,72 @@
 
 import os
-from datetime import datetime, timezone
+import logging
 from flask import Flask, request, jsonify, Response
 
 app = Flask(__name__)
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger("adms")
 
-# Test mode only. No real attendance data is stored.
-# Do not connect a live biometric device yet.
+TEST_MODE = True
 
-@app.route("/")
+
+@app.get("/")
 def home():
     return jsonify({
         "application": "eSSL X2008 ADMS Receiver",
-        "mode": "TEST ONLY",
-        "status": "running"
+        "status": "running",
+        "mode": "TEST ONLY"
     })
 
 
-@app.route("/health")
+@app.get("/health")
 def health():
-    return jsonify({
-        "status": "ok",
-        "timestamp": datetime.now(
-            timezone.utc
-        ).isoformat()
-    })
+    return jsonify({"status": "ok"})
 
 
-@app.route(
-    "/iclock/cdata",
-    methods=["GET", "POST"]
-)
-@app.route(
-    "/iclock/cdata.aspx",
-    methods=["GET", "POST"]
-)
-def cdata():
+@app.get("/iclock/cdata")
+def initialize_device():
+    sn = request.args.get("SN", "")
 
-    # Prevent accidental acceptance of real device data.
-    # This endpoint is for synthetic testing only.
-    if request.method == "GET":
-        return Response(
-            "TEST RECEIVER - NOT READY FOR DEVICE\n",
-            mimetype="text/plain"
-        )
+    logger.info(
+        "ADMS initialization received; serial_present=%s",
+        bool(sn)
+    )
 
+    # Safe test response: do not register real devices yet.
     return Response(
-        "TEST MODE - ATTENDANCE NOT ACCEPTED\n",
+        "TEST RECEIVER - NOT READY FOR DEVICE",
+        mimetype="text/plain"
+    )
+
+
+@app.post("/iclock/cdata")
+def receive_attendance():
+    table = request.args.get("table", "")
+    payload = request.get_data(cache=False)
+
+    logger.info(
+        "ADMS POST test; table=%s; bytes=%s",
+        table[:32],
+        len(payload)
+    )
+
+    # Never store or forward attendance in test mode.
+    return Response(
+        "TEST ONLY - DATA NOT STORED",
         status=503,
         mimetype="text/plain"
     )
 
 
-@app.route("/iclock/getrequest")
-@app.route("/iclock/getrequest.aspx")
-def getrequest():
-    return Response(
-        "TEST RECEIVER\n",
-        mimetype="text/plain"
-    )
+@app.route("/iclock/getrequest", methods=["GET", "POST"])
+def get_request():
+    return Response("TEST RECEIVER", mimetype="text/plain")
 
 
-@app.route(
-    "/iclock/devicecmd",
-    methods=["GET", "POST"]
-)
-@app.route(
-    "/iclock/devicecmd.aspx",
-    methods=["GET", "POST"]
-)
-def devicecmd():
-    return Response(
-        "TEST RECEIVER\n",
-        mimetype="text/plain"
-    )
+@app.route("/iclock/devicecmd", methods=["GET", "POST"])
+def device_command():
+    return Response("TEST RECEIVER", mimetype="text/plain")
 
 
 if __name__ == "__main__":
