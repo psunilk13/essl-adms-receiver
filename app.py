@@ -405,6 +405,13 @@ def receive_attendance():
 
             if punch_date < cutoff:
                 blocked += 1
+
+                logger.info(
+                    "PUNCH BLOCKED; date=%s; cutoff=%s",
+                    punch_date,
+                    cutoff
+                )
+
                 continue
 
             planned.add(key)
