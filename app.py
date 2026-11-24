@@ -33,9 +33,9 @@ ERP_SYNC_ENABLED = (
 )
 
 SYNC_START_DATE = datetime.strptime(
-    os.environ.get("SYNC_FROM_DATE", "2026-11-24"),
-    "%Y-%m-%d"
-).date()
+    os.environ["SYNC_FROM_DATE"],
+    "%Y-%m-%d %H:%M:%S"
+)
 
 DEVICE_SERIAL = os.environ.get(
     "ALLOWED_DEVICE_SN", ""
@@ -403,7 +403,7 @@ def process_punch(log):
     punch_date = datetime.strptime(
         punch_time,
         "%Y-%m-%d %H:%M:%S"
-    ).date()
+    )
 
     if punch_date < SYNC_START_DATE:
 
