@@ -1,5 +1,7 @@
 import os
 import logging
+import urllib.request
+import urllib.error
 from flask import Flask, request, jsonify, Response
 
 app = Flask(__name__)
@@ -118,7 +120,51 @@ def device_command():
         status=503,
         mimetype="text/plain"
     )
+def test_erp_connection():
 
+    erp_url = os.environ.get("ERP_URL", "").rstrip("/")
+    api_key = os.environ.get("ERP_API_KEY", "")
+    api_secret = os.environ.get("ERP_API_SECRET", "")
+
+    if not all([erp_url, api_key, api_secret]):
+        logger.error("ERP CONNECTION: Missing configuration")
+        return
+
+    url = (
+        erp_url
+        + "/api/method/frappe.auth.get_logged_user"
+    )
+
+    req = urllib.request.Request(
+        url,
+        headers={
+            "Authorization": f"token {api_key}:{api_secret}",
+            "Accept": "application/json"
+        },
+        method="GET"
+    )
+
+    try:
+        with urllib.request.urlopen(req, timeout=15) as res:
+            logger.info(
+                "ERP CONNECTION SUCCESS; status=%s",
+                res.status
+            )
+
+    except urllib.error.HTTPError as e:
+        logger.error(
+            "ERP CONNECTION FAILED; status=%s",
+            e.code
+        )
+
+    except Exception as e:
+        logger.error(
+            "ERP CONNECTION FAILED; type=%s",
+            type(e).__name__
+        )
+
+
+test_erp_connection()
 
 if __name__ == "__main__":
 
