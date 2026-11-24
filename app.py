@@ -67,7 +67,30 @@ def receive_attendance():
     sn = request.args.get("SN", "")
     table = request.args.get("table", "")
     payload = request.get_data(cache=False)
+    if table == "ATTLOG":
 
+    try:
+        lines = payload.decode("utf-8").splitlines()
+
+        logger.info(
+            "ATTLOG RECORD COUNT: %s",
+            len(lines)
+        )
+
+        for line in lines[:3]:
+
+            fields = line.split("\t")
+
+            logger.info(
+                "ATTLOG FORMAT; fields=%s; "
+                "status=%s; verification=%s",
+                len(fields),
+                fields[2] if len(fields) > 2 else "Missing",
+                fields[3] if len(fields) > 3 else "Missing"
+            )
+
+    except UnicodeDecodeError:
+        logger.error("ATTLOG DECODING FAILED")
     logger.info(
         "ADMS DATA RECEIVED; serial_present=%s; "
         "table=%r; bytes=%s",
