@@ -459,6 +459,52 @@ def receive_attendance():
             503
         )
 
+        except ValueError as e:
+
+        safe_errors = {
+            "Employee missing or duplicate mapping",
+            "Employee is not active",
+            "SYNC_FROM_DATE missing"
+        }
+
+        reason = (
+            str(e) if str(e) in safe_errors
+            else "Invalid configuration or data"
+        )
+
+        logger.error(
+            "ATTLOG VALIDATION FAILED; reason=%s",
+            reason
+        )
+
+        return plain_response(
+            "ATTLOG VALIDATION FAILED",
+            503
+        )
+
+        except ValueError as e:
+
+        safe_errors = {
+            "Employee missing or duplicate mapping",
+            "Employee is not active",
+            "SYNC_FROM_DATE missing"
+        }
+
+        reason = (
+            str(e) if str(e) in safe_errors
+            else "Invalid configuration or data"
+        )
+
+        logger.error(
+            "ATTLOG VALIDATION FAILED; reason=%s",
+            reason
+        )
+
+        return plain_response(
+            "ATTLOG VALIDATION FAILED",
+            503
+        )
+
     except Exception as e:
 
         logger.error(
