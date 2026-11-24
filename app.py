@@ -67,30 +67,35 @@ def receive_attendance():
     sn = request.args.get("SN", "")
     table = request.args.get("table", "")
     payload = request.get_data(cache=False)
+
     if table == "ATTLOG":
 
-    try:
-        lines = payload.decode("utf-8").splitlines()
-
-        logger.info(
-            "ATTLOG RECORD COUNT: %s",
-            len(lines)
-        )
-
-        for line in lines[:3]:
-
-            fields = line.split("\t")
+        try:
+            lines = [
+                line for line in payload.decode("utf-8").splitlines()
+                if line.strip()
+            ]
 
             logger.info(
-                "ATTLOG FORMAT; fields=%s; "
-                "status=%s; verification=%s",
-                len(fields),
-                fields[2] if len(fields) > 2 else "Missing",
-                fields[3] if len(fields) > 3 else "Missing"
+                "ATTLOG RECORD COUNT: %s",
+                len(lines)
             )
 
-    except UnicodeDecodeError:
-        logger.error("ATTLOG DECODING FAILED")
+            for line in lines[:3]:
+
+                fields = line.split("\t")
+
+                logger.info(
+                    "ATTLOG FORMAT; fields=%s; "
+                    "status=%s; verification=%s",
+                    len(fields),
+                    fields[2] if len(fields) > 2 and fields[2].isdigit() else "Unknown",
+                    fields[3] if len(fields) > 3 and fields[3].isdigit() else "Unknown"
+                )
+
+        except UnicodeDecodeError:
+            logger.error("ATTLOG DECODING FAILED")
+
     logger.info(
         "ADMS DATA RECEIVED; serial_present=%s; "
         "table=%r; bytes=%s",
@@ -99,15 +104,11 @@ def receive_attendance():
         len(payload)
     )
 
-    # Do not acknowledge records until
-    # permanent storage is implemented.
-
     return Response(
         "DATA NOT STORED",
         status=503,
         mimetype="text/plain"
     )
-
 
 # Device Polling - No Pending Commands
 @app.get("/iclock/getrequest")
