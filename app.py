@@ -1,5 +1,6 @@
 
 import os
+import re
 import json
 import logging
 import threading
@@ -10,6 +11,7 @@ import urllib.parse
 from datetime import datetime
 from flask import Flask, request, jsonify, Response
 
+
 app = Flask(__name__)
 
 logging.basicConfig(level=logging.INFO)
@@ -17,32 +19,41 @@ logger = logging.getLogger("adms")
 
 app.config["MAX_CONTENT_LENGTH"] = 2 * 1024 * 1024
 
+
 # ==========================================
 # CONFIGURATION
 # ==========================================
 
-ERP_URL = os.environ.get("ERP_URL", "").rstrip("/")
-ERP_API_KEY = os.environ.get("ERP_API_KEY", "")
-ERP_API_SECRET = os.environ.get("ERP_API_SECRET", "")
+ERP_URL = os.environ.get(
+    "ERP_URL", ""
+).rstrip("/")
 
-ERP_SYNC_ENABLED = (
-    os.environ.get("ERP_SYNC_ENABLED", "false").lower()
-    == "true"
+ERP_API_KEY = os.environ.get(
+    "ERP_API_KEY", ""
 )
 
-ALLOWED_DEVICE_SN = os.environ.get(
-    "ALLOWED_DEVICE_SN", ""
-).strip()
+ERP_API_SECRET = os.environ.get(
+    "ERP_API_SECRET", ""
+)
+
+ERP_SYNC_ENABLED = (
+    os.environ.get("ERP_SYNC_ENABLED", "false")
+    .strip().lower() == "true"
+)
 
 SYNC_FROM_DATE = os.environ.get(
     "SYNC_FROM_DATE", ""
+).strip()
+
+ALLOWED_DEVICE_SN = os.environ.get(
+    "ALLOWED_DEVICE_SN", ""
 ).strip()
 
 SYNC_LOCK = threading.Lock()
 
 
 # ==========================================
-# RESPONSE HELPER
+# COMMON RESPONSE
 # ==========================================
 
 def plain_response(message, status=200):
@@ -54,21 +65,17 @@ def plain_response(message, status=200):
     )
 
 
-# ==========================================
-# DEVICE FILTER
-# ==========================================
-
 def authorized_device(sn):
 
     return bool(
-        ALLOWED_DEVICE_SN
-        and sn
+        sn
+        and ALLOWED_DEVICE_SN
         and sn == ALLOWED_DEVICE_SN
     )
 
 
 # ==========================================
-# ERPNext API HELPER
+# ERP API REQUEST
 # ==========================================
 
 def erp_request(path, method="GET", data=None):
@@ -78,10 +85,14 @@ def erp_request(path, method="GET", data=None):
         ERP_API_KEY,
         ERP_API_SECRET
     ]):
-        raise RuntimeError("ERP configuration missing")
+        raise RuntimeError(
+            "ERP configuration missing"
+        )
 
     if not ERP_URL.startswith("https://"):
-        raise RuntimeError("ERP HTTPS required")
+        raise RuntimeError(
+            "ERP HTTPS required"
+        )
 
     headers = {
         "Authorization": (
@@ -114,7 +125,33 @@ def erp_request(path, method="GET", data=None):
 
 
 # ==========================================
-# FIND EMPLOYEE
+# HOME AND HEALTH
+# ==========================================
+
+@app.get("/")
+def home():
+
+    return jsonify({
+        "application": "eSSL X2008 ADMS Receiver",
+        "status": "running",
+        "mode": (
+            "LIVE SYNC"
+            if ERP_SYNC_ENABLED
+            else "DRY RUN"
+        )
+    })
+
+
+@app.get("/health")
+def health():
+
+    return jsonify({
+        "status": "ok"
+    })
+
+
+# ==========================================
+# EMPLOYEE MAPPING
 # ==========================================
 
 def get_employee(device_id):
@@ -125,7 +162,8 @@ def get_employee(device_id):
         ]),
         "fields": json.dumps([
             "name",
-            "status"
+            "status",
+            "attendance_device_id"
         ]),
         "limit_page_length": 2
     })
@@ -137,14 +175,15 @@ def get_employee(device_id):
     employees = result.get("data", [])
 
     if len(employees) != 1:
-        raise ValueError(
-            "Employee missing or duplicate mapping"
-        )
+        return None
 
     employee = employees[0]
 
     if employee.get("status") != "Active":
-        raise ValueError("Employee is not active")
+        return None
+
+    if employee.get("attendance_device_id") != device_id:
+        return None
 
     return employee["name"]
 
@@ -190,7 +229,15 @@ def create_checkin(employee, punch_time, sn):
         data=data
     )
 
-    return result
+    document = result.get("data", {})
+
+    if not document.get("name"):
+        raise RuntimeError(
+            "Checkin creation not confirmed"
+        )
+
+    return document["name"]
+
 
 # ==========================================
 # PARSE ATTENDANCE DATA
@@ -207,29 +254,28 @@ def parse_attendance(payload):
     ]
 
     if not lines:
-        raise ValueError("Empty attendance batch")
+        raise ValueError(
+            "Empty attendance batch"
+        )
 
     for line in lines:
 
         fields = line.split("\t")
 
         if len(fields) < 4:
-            raise ValueError("Invalid attendance format")
+            raise ValueError(
+                "Invalid attendance format"
+            )
 
         device_id = fields[0].strip()
-        logger.info(
-            "DEVICE ID FORMAT; length=%s; pattern=%s",
-            len(device_id),
-            "".join(
-                "9" if c.isdigit()
-                else "A" if c.isalpha()
-                else c if c in " -_=:" else "?"
-                for c in device_id[:40]
-            )
-        )
 
-        if not device_id:
-            raise ValueError("Missing biometric user ID")
+        if not re.fullmatch(
+            r"[A-Za-z0-9_-]{1,40}",
+            device_id
+        ):
+            raise ValueError(
+                "Invalid biometric ID"
+            )
 
         punch_datetime = datetime.strptime(
             fields[1].strip(),
@@ -253,31 +299,7 @@ def parse_attendance(payload):
 
 
 # ==========================================
-# HOME
-# ==========================================
-
-@app.get("/")
-def home():
-
-    return jsonify({
-        "application": "eSSL X2008 ADMS Receiver",
-        "status": "running",
-        "mode": (
-            "LIVE SYNC"
-            if ERP_SYNC_ENABLED
-            else "DRY RUN"
-        )
-    })
-
-
-@app.get("/health")
-def health():
-
-    return jsonify({"status": "ok"})
-
-
-# ==========================================
-# DEVICE INITIALIZATION
+# ADMS DEVICE INITIALIZATION
 # ==========================================
 
 @app.get("/iclock/cdata")
@@ -287,9 +309,13 @@ def initialize_device():
     sn = request.args.get("SN", "")
 
     if not authorized_device(sn):
-        return plain_response("Unauthorized", 403)
+        return plain_response(
+            "Unauthorized", 403
+        )
 
-    logger.info("ADMS INITIALIZATION SUCCESS")
+    logger.info(
+        "ADMS INITIALIZATION RECEIVED"
+    )
 
     response = (
         f"GET OPTION FROM: {sn}\n"
@@ -302,7 +328,7 @@ def initialize_device():
 
 
 # ==========================================
-# RECEIVE ATTENDANCE
+# RECEIVE AND SYNC ATTENDANCE
 # ==========================================
 
 @app.post("/iclock/cdata")
@@ -313,16 +339,36 @@ def receive_attendance():
     table = request.args.get("table", "")
 
     if not authorized_device(sn):
-        return plain_response("Unauthorized", 403)
+        return plain_response(
+            "Unauthorized", 403
+        )
 
-    if table != "ATTLOG":
-        return plain_response("Unsupported table", 503)
+    if table.upper() != "ATTLOG":
+        return plain_response(
+            "Unsupported table", 503
+        )
 
     if not SYNC_LOCK.acquire(blocking=False):
-        return plain_response("Receiver busy", 503)
+        return plain_response(
+            "Receiver busy", 503
+        )
 
     try:
-        payload = request.get_data(cache=False)
+
+        if not SYNC_FROM_DATE:
+            raise ValueError(
+                "SYNC_FROM_DATE missing"
+            )
+
+        cutoff = datetime.strptime(
+            SYNC_FROM_DATE,
+            "%Y-%m-%d"
+        ).date()
+
+        payload = request.get_data(
+            cache=False
+        )
+
         records = parse_attendance(payload)
 
         logger.info(
@@ -330,26 +376,15 @@ def receive_attendance():
             len(records)
         )
 
-        if not SYNC_FROM_DATE:
-            raise ValueError("SYNC_FROM_DATE missing")
-
-        cutoff = datetime.strptime(
-            SYNC_FROM_DATE,
-            "%Y-%m-%d"
-        ).date()
-
         employee_cache = {}
-        planned = set()
+        processed = set()
+
         created = 0
-
-        sync_enabled = (
-            os.environ.get("ERP_SYNC_ENABLED", "false")
-            .strip().lower() == "true"
-        )
-
+        would_create = 0
         duplicates = 0
         blocked = 0
         unmapped = 0
+        failed = 0
 
         for record in records:
 
@@ -361,125 +396,144 @@ def receive_attendance():
                 "%Y-%m-%d %H:%M:%S"
             ).date()
 
-            if device_id not in employee_cache:
+            try:
 
-                try:
-                    employee_cache[device_id] = get_employee(
+                # Employee mapping
+
+                if device_id not in employee_cache:
+
+                    employee_cache[device_id] = (
+                        get_employee(device_id)
+                    )
+
+                employee = employee_cache[device_id]
+
+                if not employee:
+
+                    unmapped += 1
+
+                    logger.info(
+                        "UNMAPPED EMPLOYEE; "
+                        "device_id=%s",
                         device_id
                     )
 
-                except ValueError as e:
+                    continue
 
-                    employee_cache[device_id] = None
+                # Duplicate protection
 
-                    reason = (
-                        str(e)
-                        if str(e) in (
-                            "Employee missing or duplicate mapping",
-                            "Employee is not active"
-                        )
-                        else "Invalid employee mapping"
-                    )
+                key = (employee, punch_time)
 
-                    logger.warning(
-                        "EMPLOYEE MAPPING ISSUE; device_id=%r; reason=%s",
-                        device_id if device_id.isascii() and device_id.replace("-", "").isalnum() and len(device_id) <= 20 else "INVALID_ID_FORMAT",
-                        reason
-                    )
+                if key in processed:
 
-            employee = employee_cache[device_id]
+                    duplicates += 1
+                    continue
 
-            if not employee:
-                unmapped += 1
-                continue
-
-            key = (employee, punch_time)
-
-            if key in planned:
-                duplicates += 1
-                continue
-
-            if checkin_exists(employee, punch_time):
-                duplicates += 1
-                continue
-
-            if punch_date < cutoff:
-                blocked += 1
-
-                logger.info(
-                    "PUNCH BLOCKED; date=%s; cutoff=%s",
-                    punch_date,
-                    cutoff
-                )
-
-                continue
-
-            planned.add(key)
-            if sync_enabled:
-
-                create_checkin(
+                if checkin_exists(
                     employee,
-                    punch_time,
-                    sn
+                    punch_time
+                ):
+
+                    duplicates += 1
+                    processed.add(key)
+                    continue
+
+                # Date restriction
+
+                if punch_date < cutoff:
+
+                    blocked += 1
+
+                    logger.info(
+                        "PUNCH BLOCKED; "
+                        "date=%s; cutoff=%s",
+                        punch_date,
+                        cutoff
+                    )
+
+                    continue
+
+                # Create Employee Checkin
+
+                if ERP_SYNC_ENABLED:
+
+                    create_checkin(
+                        employee,
+                        punch_time,
+                        sn
+                    )
+
+                    created += 1
+
+                    logger.info(
+                        "EMPLOYEE CHECKIN CREATED; "
+                        "device_id=%s",
+                        device_id
+                    )
+
+                else:
+
+                    would_create += 1
+
+                processed.add(key)
+
+            except urllib.error.HTTPError as e:
+
+                failed += 1
+
+                logger.error(
+                    "ERP CHECKIN FAILED; status=%s",
+                    e.code
                 )
 
-                created += 1
+            except Exception as e:
 
-                logger.info("EMPLOYEE CHECKIN CREATED")
+                failed += 1
 
-            planned.add(key)
+                logger.error(
+                    "RECORD PROCESSING FAILED; type=%s",
+                    type(e).__name__
+                )
+
+        # Synchronization summary
 
         logger.info(
             "SYNC COMPLETE; total=%s; "
             "created=%s; would_create=%s; "
-            "duplicates=%s; blocked=%s; unmapped=%s",
+            "duplicates=%s; blocked=%s; "
+            "unmapped=%s; failed=%s",
             len(records),
             created,
-            0 if sync_enabled else len(planned),
+            would_create,
             duplicates,
             blocked,
-            unmapped
+            unmapped,
+            failed
         )
 
-        if not sync_enabled:
+        # Dry run: do not acknowledge records
+
+        if not ERP_SYNC_ENABLED:
+
             return plain_response(
                 "DRY RUN - DATA NOT STORED",
                 503
             )
 
-        if unmapped > 0 or blocked > 0:
+        # Preserve unresolved records
+
+        if unmapped or blocked or failed:
+
             return plain_response(
                 "PARTIAL SYNC - RECORDS PENDING",
                 503
             )
 
+        # Acknowledge only fully processed batch
+
         return plain_response(
             f"OK: {len(records)}",
             200
-        )
-
-    except urllib.error.HTTPError as e:
-
-        logger.error(
-            "ATTLOG ERP ERROR; status=%s",
-            e.code
-        )
-
-        return plain_response(
-            "ERP SYNC FAILED",
-            503
-        )
-
-    except ValueError as e:
-
-        logger.error(
-            "ATTLOG VALIDATION FAILED; "
-            "invalid configuration or data"
-        )
-
-        return plain_response(
-            "ATTLOG VALIDATION FAILED",
-            503
         )
 
     except Exception as e:
@@ -495,7 +549,9 @@ def receive_attendance():
         )
 
     finally:
+
         SYNC_LOCK.release()
+
 
 # ==========================================
 # DEVICE POLLING
@@ -508,7 +564,9 @@ def get_request():
     sn = request.args.get("SN", "")
 
     if not authorized_device(sn):
-        return plain_response("Unauthorized", 403)
+        return plain_response(
+            "Unauthorized", 403
+        )
 
     return plain_response("OK")
 
@@ -527,24 +585,60 @@ def get_request():
 )
 def device_command():
 
+    sn = request.args.get("SN", "")
+
+    if not authorized_device(sn):
+        return plain_response(
+            "Unauthorized", 403
+        )
+
     return plain_response(
-        "NOT IMPLEMENTED",
-        503
+        "NOT IMPLEMENTED", 503
     )
 
 
 # ==========================================
-# STARTUP
+# ERP CONNECTION TEST
 # ==========================================
 
+def test_erp_connection():
+
+    try:
+
+        erp_request(
+            "/api/method/frappe.auth.get_logged_user"
+        )
+
+        logger.info(
+            "ERP CONNECTION SUCCESS"
+        )
+
+    except Exception as e:
+
+        logger.error(
+            "ERP CONNECTION FAILED; type=%s",
+            type(e).__name__
+        )
+
+
+test_erp_connection()
+
 logger.info(
-    "RECEIVER MODE: %s",
-    "LIVE SYNC" if ERP_SYNC_ENABLED else "DRY RUN"
+    "RECEIVER STARTED; sync_enabled=%s; cutoff=%s",
+    ERP_SYNC_ENABLED,
+    SYNC_FROM_DATE
 )
+
+
+# ==========================================
+# APPLICATION START
+# ==========================================
 
 if __name__ == "__main__":
 
-    port = int(os.environ.get("PORT", 10000))
+    port = int(
+        os.environ.get("PORT", 10000)
+    )
 
     app.run(
         host="0.0.0.0",
