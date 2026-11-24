@@ -26,6 +26,7 @@ def health():
 
 # ADMS Device Initialization
 @app.get("/iclock/cdata")
+@app.get("/iclock/cdata.aspx")
 def initialize_device():
 
     sn = request.args.get("SN", "")
@@ -56,6 +57,7 @@ def initialize_device():
 
 # Attendance Data Reception
 @app.post("/iclock/cdata")
+@app.post("/iclock/cdata.aspx")
 def receive_attendance():
 
     sn = request.args.get("SN", "")
@@ -82,6 +84,7 @@ def receive_attendance():
 
 # Device Polling - No Pending Commands
 @app.get("/iclock/getrequest")
+@app.get("/iclock/getrequest.aspx")
 def get_request():
 
     sn = request.args.get("SN", "")
@@ -100,6 +103,10 @@ def get_request():
 # Device Command Response
 @app.route(
     "/iclock/devicecmd",
+    methods=["GET", "POST"]
+)
+@app.route(
+    "/iclock/devicecmd.aspx",
     methods=["GET", "POST"]
 )
 def device_command():
