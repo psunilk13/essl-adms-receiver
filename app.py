@@ -2,6 +2,8 @@ import os
 import logging
 import urllib.request
 import urllib.error
+import json
+import urllib.parse
 from flask import Flask, request, jsonify, Response
 
 app = Flask(__name__)
@@ -165,6 +167,78 @@ def test_erp_connection():
 
 
 test_erp_connection()
+
+def test_employee_mapping():
+
+    erp_url = os.environ.get("ERP_URL", "").rstrip("/")
+    api_key = os.environ.get("ERP_API_KEY", "")
+    api_secret = os.environ.get("ERP_API_SECRET", "")
+
+    device_id = "101"
+
+    params = urllib.parse.urlencode({
+        "filters": json.dumps([
+            ["attendance_device_id", "=", device_id]
+        ]),
+        "fields": json.dumps([
+            "name",
+            "attendance_device_id",
+            "status"
+        ]),
+        "limit_page_length": 2
+    })
+
+    url = erp_url + "/api/resource/Employee?" + params
+
+    req = urllib.request.Request(
+        url,
+        headers={
+            "Authorization": f"token {api_key}:{api_secret}",
+            "Accept": "application/json"
+        },
+        method="GET"
+    )
+
+    try:
+        with urllib.request.urlopen(req, timeout=15) as res:
+
+            result = json.loads(res.read().decode("utf-8"))
+            employees = result.get("data", [])
+
+            if len(employees) == 1:
+
+                employee = employees[0]
+
+                logger.info(
+                    "EMPLOYEE MAPPING SUCCESS; "
+                    "device_id=%s; employee=%s; status=%s",
+                    device_id,
+                    employee["name"],
+                    employee["status"]
+                )
+
+            elif len(employees) > 1:
+                logger.error("EMPLOYEE MAPPING: Duplicate Device ID")
+
+            else:
+                logger.warning("EMPLOYEE MAPPING: Employee not found")
+
+    except urllib.error.HTTPError as e:
+        logger.error(
+            "EMPLOYEE MAPPING FAILED; status=%s",
+            e.code
+        )
+
+    except Exception as e:
+        logger.error(
+            "EMPLOYEE MAPPING FAILED; type=%s",
+            type(e).__name__
+        )
+
+
+test_employee_mapping()
+
+
 
 if __name__ == "__main__":
 
