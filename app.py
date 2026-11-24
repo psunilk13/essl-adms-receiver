@@ -383,7 +383,7 @@ def receive_attendance():
 
                     logger.warning(
                         "EMPLOYEE MAPPING ISSUE; device_id=%r; reason=%s",
-                        device_id if device_id.isdigit() and len(device_id) <= 12 else "INVALID_ID_FORMAT",
+                        device_id if device_id.isascii() and device_id.replace("-", "").isalnum() and len(device_id) <= 20 else "INVALID_ID_FORMAT",
                         reason
                     )
 
