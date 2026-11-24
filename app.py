@@ -33,12 +33,12 @@ ERP_SYNC_ENABLED = (
 )
 
 SYNC_START_DATE = datetime.strptime(
-    os.environ.get("SYNC_START_DATE", "2026-11-24"),
+    os.environ.get("SYNC_FROM_DATE", "2026-11-24"),
     "%Y-%m-%d"
 ).date()
 
 DEVICE_SERIAL = os.environ.get(
-    "DEVICE_SERIAL", ""
+    "ALLOWED_DEVICE_SN", ""
 ).strip()
 
 
