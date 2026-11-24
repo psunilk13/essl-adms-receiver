@@ -2,15 +2,14 @@
 import os
 import re
 import json
+import hashlib
 import logging
-import threading
 import urllib.request
 import urllib.error
 import urllib.parse
 
 from datetime import datetime
 from flask import Flask, request, jsonify, Response
-
 
 app = Flask(__name__)
 
@@ -24,54 +23,23 @@ app.config["MAX_CONTENT_LENGTH"] = 2 * 1024 * 1024
 # CONFIGURATION
 # ==========================================
 
-ERP_URL = os.environ.get(
-    "ERP_URL", ""
-).rstrip("/")
-
-ERP_API_KEY = os.environ.get(
-    "ERP_API_KEY", ""
-)
-
-ERP_API_SECRET = os.environ.get(
-    "ERP_API_SECRET", ""
-)
+ERP_URL = os.environ.get("ERP_URL", "").rstrip("/")
+ERP_API_KEY = os.environ.get("ERP_API_KEY", "")
+ERP_API_SECRET = os.environ.get("ERP_API_SECRET", "")
 
 ERP_SYNC_ENABLED = (
-    os.environ.get("ERP_SYNC_ENABLED", "false")
-    .strip().lower() == "true"
+    os.environ.get("ERP_SYNC_ENABLED", "false").lower()
+    == "true"
 )
 
-SYNC_FROM_DATE = os.environ.get(
-    "SYNC_FROM_DATE", ""
+SYNC_START_DATE = datetime.strptime(
+    os.environ.get("SYNC_START_DATE", "2026-11-24"),
+    "%Y-%m-%d"
+).date()
+
+DEVICE_SERIAL = os.environ.get(
+    "DEVICE_SERIAL", ""
 ).strip()
-
-ALLOWED_DEVICE_SN = os.environ.get(
-    "ALLOWED_DEVICE_SN", ""
-).strip()
-
-SYNC_LOCK = threading.Lock()
-
-
-# ==========================================
-# COMMON RESPONSE
-# ==========================================
-
-def plain_response(message, status=200):
-
-    return Response(
-        message,
-        status=status,
-        mimetype="text/plain"
-    )
-
-
-def authorized_device(sn):
-
-    return bool(
-        sn
-        and ALLOWED_DEVICE_SN
-        and sn == ALLOWED_DEVICE_SN
-    )
 
 
 # ==========================================
@@ -85,14 +53,10 @@ def erp_request(path, method="GET", data=None):
         ERP_API_KEY,
         ERP_API_SECRET
     ]):
-        raise RuntimeError(
-            "ERP configuration missing"
-        )
+        raise RuntimeError("ERP configuration missing")
 
     if not ERP_URL.startswith("https://"):
-        raise RuntimeError(
-            "ERP HTTPS required"
-        )
+        raise RuntimeError("ERP HTTPS required")
 
     headers = {
         "Authorization": (
@@ -125,6 +89,28 @@ def erp_request(path, method="GET", data=None):
 
 
 # ==========================================
+# DEVICE VALIDATION
+# ==========================================
+
+def valid_device(sn):
+
+    return bool(
+        DEVICE_SERIAL
+        and sn
+        and sn == DEVICE_SERIAL
+    )
+
+
+def plain_response(message, status=200):
+
+    return Response(
+        message,
+        status=status,
+        mimetype="text/plain"
+    )
+
+
+# ==========================================
 # HOME AND HEALTH
 # ==========================================
 
@@ -134,20 +120,15 @@ def home():
     return jsonify({
         "application": "eSSL X2008 ADMS Receiver",
         "status": "running",
-        "mode": (
-            "LIVE SYNC"
-            if ERP_SYNC_ENABLED
-            else "DRY RUN"
-        )
+        "erp_sync_enabled": ERP_SYNC_ENABLED,
+        "sync_start_date": str(SYNC_START_DATE)
     })
 
 
 @app.get("/health")
 def health():
 
-    return jsonify({
-        "status": "ok"
-    })
+    return jsonify({"status": "ok"})
 
 
 # ==========================================
@@ -162,8 +143,7 @@ def get_employee(device_id):
         ]),
         "fields": json.dumps([
             "name",
-            "status",
-            "attendance_device_id"
+            "status"
         ]),
         "limit_page_length": 2
     })
@@ -182,14 +162,164 @@ def get_employee(device_id):
     if employee.get("status") != "Active":
         return None
 
-    if employee.get("attendance_device_id") != device_id:
-        return None
-
     return employee["name"]
 
 
 # ==========================================
-# DUPLICATE CHECK
+# PARSE ATTENDANCE
+# ==========================================
+
+def parse_attendance(payload):
+
+    records = []
+
+    lines = [
+        line
+        for line in payload.decode("utf-8").splitlines()
+        if line.strip()
+    ]
+
+    if not lines:
+        raise ValueError("Empty attendance batch")
+
+    for line in lines:
+
+        fields = line.split("\t")
+
+        if len(fields) < 4:
+            raise ValueError("Invalid attendance format")
+
+        device_id = fields[0].strip()
+
+        if not re.fullmatch(
+            r"[A-Za-z0-9_-]{1,100}",
+            device_id
+        ):
+            raise ValueError("Invalid device user ID")
+
+        punch_datetime = datetime.strptime(
+            fields[1].strip(),
+            "%Y-%m-%d %H:%M:%S"
+        )
+
+        records.append({
+            "device_id": device_id,
+            "punch_time": punch_datetime.strftime(
+                "%Y-%m-%d %H:%M:%S"
+            )
+        })
+
+    records.sort(
+        key=lambda record: record["punch_time"]
+    )
+
+    return records
+
+
+# ==========================================
+# UNIQUE PUNCH KEY
+# ==========================================
+
+def generate_punch_key(sn, device_id, punch_time):
+
+    value = json.dumps([
+        sn,
+        device_id,
+        punch_time
+    ])
+
+    return hashlib.sha256(
+        value.encode("utf-8")
+    ).hexdigest()
+
+
+# ==========================================
+# BIOMETRIC PUNCH LOG
+# ==========================================
+
+BUFFER_PATH = "/api/resource/Biometric%20Punch%20Log"
+
+
+def get_punch_log(punch_key):
+
+    try:
+
+        result = erp_request(
+            BUFFER_PATH + "/" + punch_key
+        )
+
+        return result["data"]
+
+    except urllib.error.HTTPError as e:
+
+        if e.code == 404:
+            return None
+
+        raise
+
+
+def store_punch(sn, record):
+
+    device_id = record["device_id"]
+    punch_time = record["punch_time"]
+
+    punch_key = generate_punch_key(
+        sn,
+        device_id,
+        punch_time
+    )
+
+    existing = get_punch_log(punch_key)
+
+    if existing:
+        return existing
+
+    data = {
+        "punch_key": punch_key,
+        "device_serial_number": sn,
+        "device_user_id": device_id,
+        "punch_time": punch_time,
+        "status": "Pending"
+    }
+
+    try:
+
+        result = erp_request(
+            BUFFER_PATH,
+            method="POST",
+            data=data
+        )
+
+        logger.info("PUNCH BUFFERED")
+
+        return result["data"]
+
+    except Exception:
+
+        # Handle a retry after an uncertain API response.
+
+        existing = get_punch_log(punch_key)
+
+        if existing:
+            return existing
+
+        raise
+
+
+def update_punch_log(name, data):
+
+    return erp_request(
+        BUFFER_PATH + "/" + urllib.parse.quote(
+            name,
+            safe=""
+        ),
+        method="PUT",
+        data=data
+    )
+
+
+# ==========================================
+# EMPLOYEE CHECKIN DUPLICATE CHECK
 # ==========================================
 
 def checkin_exists(employee, punch_time):
@@ -207,7 +337,12 @@ def checkin_exists(employee, punch_time):
         "/api/resource/Employee%20Checkin?" + params
     )
 
-    return bool(result.get("data", []))
+    records = result.get("data", [])
+
+    if records:
+        return records[0]["name"]
+
+    return None
 
 
 # ==========================================
@@ -223,83 +358,127 @@ def create_checkin(employee, punch_time, sn):
         "skip_auto_attendance": 0
     }
 
-    result = erp_request(
-        "/api/resource/Employee%20Checkin",
-        method="POST",
-        data=data
-    )
+    try:
 
-    document = result.get("data", {})
-
-    if not document.get("name"):
-        raise RuntimeError(
-            "Checkin creation not confirmed"
+        result = erp_request(
+            "/api/resource/Employee%20Checkin",
+            method="POST",
+            data=data
         )
 
-    return document["name"]
+        return result["data"]["name"]
+
+    except Exception:
+
+        # Check whether ERP saved the record
+        # before a timeout or connection failure.
+
+        existing = checkin_exists(
+            employee,
+            punch_time
+        )
+
+        if existing:
+            return existing
+
+        raise
 
 
 # ==========================================
-# PARSE ATTENDANCE DATA
+# PROCESS INDIVIDUAL PUNCH
 # ==========================================
 
-def parse_attendance(payload):
+def process_punch(log):
 
-    records = []
+    name = log["name"]
+    device_id = log["device_user_id"]
+    punch_time = log["punch_time"]
 
-    lines = [
-        line
-        for line in payload.decode("utf-8").splitlines()
-        if line.strip()
-    ]
+    if (
+        log.get("status") in ("Processed", "Duplicate")
+        and log.get("employee_checkin")
+    ):
+        return "duplicates"
 
-    if not lines:
-        raise ValueError(
-            "Empty attendance batch"
-        )
+    punch_date = datetime.strptime(
+        punch_time,
+        "%Y-%m-%d %H:%M:%S"
+    ).date()
 
-    for line in lines:
+    if punch_date < SYNC_START_DATE:
 
-        fields = line.split("\t")
-
-        if len(fields) < 4:
-            raise ValueError(
-                "Invalid attendance format"
-            )
-
-        device_id = fields[0].strip()
-
-        if not re.fullmatch(
-            r"[A-Za-z0-9_-]{1,40}",
-            device_id
-        ):
-            raise ValueError(
-                "Invalid biometric ID"
-            )
-
-        punch_datetime = datetime.strptime(
-            fields[1].strip(),
-            "%Y-%m-%d %H:%M:%S"
-        )
-
-        punch_time = punch_datetime.strftime(
-            "%Y-%m-%d %H:%M:%S"
-        )
-
-        records.append({
-            "device_id": device_id,
-            "punch_time": punch_time
+        update_punch_log(name, {
+            "status": "Blocked",
+            "remarks": "Before synchronization start date"
         })
 
-    records.sort(
-        key=lambda record: record["punch_time"]
+        return "blocked"
+
+    employee = get_employee(device_id)
+
+    if not employee:
+
+        update_punch_log(name, {
+            "status": "Unmapped",
+            "remarks": "Missing, inactive or duplicate employee mapping"
+        })
+
+        return "unmapped"
+
+    existing = checkin_exists(
+        employee,
+        punch_time
     )
 
-    return records
+    if existing:
+
+        update_punch_log(name, {
+            "employee": employee,
+            "status": "Duplicate",
+            "employee_checkin": existing,
+            "remarks": "Employee Checkin already exists"
+        })
+
+        return "duplicates"
+
+    if not ERP_SYNC_ENABLED:
+
+        update_punch_log(name, {
+            "employee": employee,
+            "status": "Pending",
+            "remarks": "Dry run - ready for synchronization"
+        })
+
+        logger.info(
+            "WOULD CREATE CHECKIN; device_id=%s",
+            device_id
+        )
+
+        return "would_create"
+
+    checkin = create_checkin(
+        employee,
+        punch_time,
+        log["device_serial_number"]
+    )
+
+    update_punch_log(name, {
+        "employee": employee,
+        "status": "Processed",
+        "employee_checkin": checkin,
+        "remarks": "Employee Checkin synchronized"
+    })
+
+    logger.info(
+        "CHECKIN CREATED; device_id=%s",
+        device_id
+    )
+
+    return "created"
 
 
 # ==========================================
-# ADMS DEVICE INITIALIZATION
+# ADMS INITIALIZATION
 # ==========================================
 
 @app.get("/iclock/cdata")
@@ -308,14 +487,10 @@ def initialize_device():
 
     sn = request.args.get("SN", "")
 
-    if not authorized_device(sn):
-        return plain_response(
-            "Unauthorized", 403
-        )
+    if not valid_device(sn):
+        return plain_response("Unknown device", 403)
 
-    logger.info(
-        "ADMS INITIALIZATION RECEIVED"
-    )
+    logger.info("ADMS INITIALIZATION RECEIVED")
 
     response = (
         f"GET OPTION FROM: {sn}\n"
@@ -328,7 +503,7 @@ def initialize_device():
 
 
 # ==========================================
-# RECEIVE AND SYNC ATTENDANCE
+# RECEIVE ATTENDANCE
 # ==========================================
 
 @app.post("/iclock/cdata")
@@ -338,36 +513,15 @@ def receive_attendance():
     sn = request.args.get("SN", "")
     table = request.args.get("table", "")
 
-    if not authorized_device(sn):
-        return plain_response(
-            "Unauthorized", 403
-        )
+    if not valid_device(sn):
+        return plain_response("Unknown device", 403)
 
-    if table.upper() != "ATTLOG":
-        return plain_response(
-            "Unsupported table", 503
-        )
+    if table != "ATTLOG":
+        return plain_response("Unsupported table", 503)
 
-    if not SYNC_LOCK.acquire(blocking=False):
-        return plain_response(
-            "Receiver busy", 503
-        )
+    payload = request.get_data(cache=False)
 
     try:
-
-        if not SYNC_FROM_DATE:
-            raise ValueError(
-                "SYNC_FROM_DATE missing"
-            )
-
-        cutoff = datetime.strptime(
-            SYNC_FROM_DATE,
-            "%Y-%m-%d"
-        ).date()
-
-        payload = request.get_data(
-            cache=False
-        )
 
         records = parse_attendance(payload)
 
@@ -376,181 +530,114 @@ def receive_attendance():
             len(records)
         )
 
-        employee_cache = {}
-        processed = set()
+        # First store the entire batch permanently.
 
-        created = 0
-        would_create = 0
-        duplicates = 0
-        blocked = 0
-        unmapped = 0
-        failed = 0
+        buffered = []
 
         for record in records:
 
-            device_id = record["device_id"]
-            punch_time = record["punch_time"]
+            log = store_punch(sn, record)
 
-            punch_date = datetime.strptime(
-                punch_time,
-                "%Y-%m-%d %H:%M:%S"
-            ).date()
-
-            try:
-
-                # Employee mapping
-
-                if device_id not in employee_cache:
-
-                    employee_cache[device_id] = (
-                        get_employee(device_id)
-                    )
-
-                employee = employee_cache[device_id]
-
-                if not employee:
-
-                    unmapped += 1
-
-                    logger.info(
-                        "UNMAPPED EMPLOYEE; "
-                        "device_id=%s",
-                        device_id
-                    )
-
-                    continue
-
-                # Duplicate protection
-
-                key = (employee, punch_time)
-
-                if key in processed:
-
-                    duplicates += 1
-                    continue
-
-                if checkin_exists(
-                    employee,
-                    punch_time
-                ):
-
-                    duplicates += 1
-                    processed.add(key)
-                    continue
-
-                # Date restriction
-
-                if punch_date < cutoff:
-
-                    blocked += 1
-
-                    logger.info(
-                        "PUNCH BLOCKED; "
-                        "date=%s; cutoff=%s",
-                        punch_date,
-                        cutoff
-                    )
-
-                    continue
-
-                # Create Employee Checkin
-
-                if ERP_SYNC_ENABLED:
-
-                    create_checkin(
-                        employee,
-                        punch_time,
-                        sn
-                    )
-
-                    created += 1
-
-                    logger.info(
-                        "EMPLOYEE CHECKIN CREATED; "
-                        "device_id=%s",
-                        device_id
-                    )
-
-                else:
-
-                    would_create += 1
-
-                processed.add(key)
-
-            except urllib.error.HTTPError as e:
-
-                failed += 1
-
-                logger.error(
-                    "ERP CHECKIN FAILED; status=%s",
-                    e.code
-                )
-
-            except Exception as e:
-
-                failed += 1
-
-                logger.error(
-                    "RECORD PROCESSING FAILED; type=%s",
-                    type(e).__name__
-                )
-
-        # Synchronization summary
+            buffered.append(log)
 
         logger.info(
-            "SYNC COMPLETE; total=%s; "
-            "created=%s; would_create=%s; "
-            "duplicates=%s; blocked=%s; "
-            "unmapped=%s; failed=%s",
-            len(records),
-            created,
-            would_create,
-            duplicates,
-            blocked,
-            unmapped,
-            failed
-        )
-
-        # Dry run: do not acknowledge records
-
-        if not ERP_SYNC_ENABLED:
-
-            return plain_response(
-                "DRY RUN - DATA NOT STORED",
-                503
-            )
-
-        # Preserve unresolved records
-
-        if unmapped or blocked or failed:
-
-            return plain_response(
-                "PARTIAL SYNC - RECORDS PENDING",
-                503
-            )
-
-        # Acknowledge only fully processed batch
-
-        return plain_response(
-            f"OK: {len(records)}",
-            200
+            "BUFFER COMPLETE; total=%s",
+            len(buffered)
         )
 
     except Exception as e:
 
         logger.error(
-            "ATTLOG PROCESSING FAILED; type=%s",
-            type(e).__name__
+            "BUFFER FAILED; type=%s; http_status=%s",
+            type(e).__name__,
+            getattr(e, "code", "")
         )
 
         return plain_response(
-            "ATTLOG PROCESSING FAILED",
+            "BUFFER FAILED",
             503
         )
 
-    finally:
+    # Process only after all punches are stored.
 
-        SYNC_LOCK.release()
+    counts = {
+        "created": 0,
+        "would_create": 0,
+        "duplicates": 0,
+        "blocked": 0,
+        "unmapped": 0,
+        "failed": 0
+    }
+
+    for log in buffered:
+
+        try:
+
+            result = process_punch(log)
+
+            counts[result] += 1
+
+        except Exception as e:
+
+            counts["failed"] += 1
+
+            logger.error(
+                "PUNCH PROCESSING FAILED; type=%s; http_status=%s",
+                type(e).__name__,
+                getattr(e, "code", "")
+            )
+
+            try:
+
+                update_punch_log(log["name"], {
+                    "status": "Failed",
+                    "remarks": type(e).__name__
+                })
+
+            except Exception:
+
+                logger.error(
+                    "FAILED TO UPDATE PUNCH STATUS"
+                )
+
+    logger.info(
+        "SYNC COMPLETE; total=%s; created=%s; "
+        "would_create=%s; duplicates=%s; "
+        "blocked=%s; unmapped=%s; failed=%s",
+        len(records),
+        counts["created"],
+        counts["would_create"],
+        counts["duplicates"],
+        counts["blocked"],
+        counts["unmapped"],
+        counts["failed"]
+    )
+
+    if not ERP_SYNC_ENABLED:
+
+        return plain_response(
+            "DRY RUN - BUFFERED",
+            503
+        )
+
+    if counts["failed"]:
+
+        return plain_response(
+            "PROCESSING FAILED",
+            503
+        )
+
+    # All punches have been stored permanently.
+    # Unmapped and blocked punches remain in ERP.
+
+    logger.info(
+        "DEVICE ACKNOWLEDGED; records=%s",
+        len(records)
+    )
+
+    return plain_response(
+        f"OK: {len(records)}"
+    )
 
 
 # ==========================================
@@ -563,10 +650,8 @@ def get_request():
 
     sn = request.args.get("SN", "")
 
-    if not authorized_device(sn):
-        return plain_response(
-            "Unauthorized", 403
-        )
+    if not valid_device(sn):
+        return plain_response("Unknown device", 403)
 
     return plain_response("OK")
 
@@ -585,53 +670,14 @@ def get_request():
 )
 def device_command():
 
-    sn = request.args.get("SN", "")
-
-    if not authorized_device(sn):
-        return plain_response(
-            "Unauthorized", 403
-        )
-
     return plain_response(
-        "NOT IMPLEMENTED", 503
+        "NOT IMPLEMENTED",
+        503
     )
 
 
 # ==========================================
-# ERP CONNECTION TEST
-# ==========================================
-
-def test_erp_connection():
-
-    try:
-
-        erp_request(
-            "/api/method/frappe.auth.get_logged_user"
-        )
-
-        logger.info(
-            "ERP CONNECTION SUCCESS"
-        )
-
-    except Exception as e:
-
-        logger.error(
-            "ERP CONNECTION FAILED; type=%s",
-            type(e).__name__
-        )
-
-
-test_erp_connection()
-
-logger.info(
-    "RECEIVER STARTED; sync_enabled=%s; cutoff=%s",
-    ERP_SYNC_ENABLED,
-    SYNC_FROM_DATE
-)
-
-
-# ==========================================
-# APPLICATION START
+# START APPLICATION
 # ==========================================
 
 if __name__ == "__main__":
