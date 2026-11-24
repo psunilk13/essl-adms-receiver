@@ -322,7 +322,6 @@ def receive_attendance():
         return plain_response("Receiver busy", 503)
 
     try:
-
         payload = request.get_data(cache=False)
         records = parse_attendance(payload)
 
@@ -343,11 +342,8 @@ def receive_attendance():
         planned = set()
 
         duplicates = 0
-        pending = 0
         blocked = 0
-        created = 0
-
-        # Validate the complete batch before writing.
+        unmapped = 0
 
         for record in records:
 
@@ -360,11 +356,35 @@ def receive_attendance():
             ).date()
 
             if device_id not in employee_cache:
-                employee_cache[device_id] = get_employee(
-                    device_id
-                )
+
+                try:
+                    employee_cache[device_id] = get_employee(
+                        device_id
+                    )
+
+                except ValueError as e:
+
+                    employee_cache[device_id] = None
+
+                    reason = (
+                        str(e)
+                        if str(e) in (
+                            "Employee missing or duplicate mapping",
+                            "Employee is not active"
+                        )
+                        else "Invalid employee mapping"
+                    )
+
+                    logger.warning(
+                        "EMPLOYEE MAPPING ISSUE; reason=%s",
+                        reason
+                    )
 
             employee = employee_cache[device_id]
+
+            if not employee:
+                unmapped += 1
+                continue
 
             key = (employee, punch_time)
 
@@ -381,70 +401,21 @@ def receive_attendance():
                 continue
 
             planned.add(key)
-            pending += 1
 
         logger.info(
-            "ATTLOG VALIDATION; total=%s; "
-            "employees=%s; duplicates=%s; "
-            "pending=%s; blocked=%s",
+            "DRY RUN COMPLETE; total=%s; "
+            "would_create=%s; duplicates=%s; "
+            "blocked=%s; unmapped=%s",
             len(records),
-            len(employee_cache),
+            len(planned),
             duplicates,
-            pending,
-            blocked
+            blocked,
+            unmapped
         )
-
-        if not ERP_SYNC_ENABLED:
-
-            logger.info(
-                "DRY RUN COMPLETE; would_create=%s; "
-                "duplicates=%s; blocked=%s",
-                pending,
-                duplicates,
-                blocked
-            )
-
-            return plain_response(
-                "DRY RUN - DATA NOT STORED",
-                503
-            )
-
-        if blocked:
-            return plain_response(
-                "Historical records require review",
-                503
-            )
-
-        # Store validated records in chronological order.
-
-        for employee, punch_time in sorted(
-            planned,
-            key=lambda item: item[1]
-        ):
-
-            # Recheck before creation.
-            if checkin_exists(employee, punch_time):
-                continue
-
-            create_checkin(
-                employee,
-                punch_time,
-                sn
-            )
-
-            created += 1
-
-        logger.info(
-            "ATTLOG SYNC SUCCESS; "
-            "total=%s; created=%s",
-            len(records),
-            created
-        )
-
-        # Acknowledge only after successful processing.
 
         return plain_response(
-            f"OK: {len(records)}"
+            "DRY RUN - DATA NOT STORED",
+            503
         )
 
     except urllib.error.HTTPError as e:
@@ -459,45 +430,11 @@ def receive_attendance():
             503
         )
 
-        except ValueError as e:
-
-        safe_errors = {
-            "Employee missing or duplicate mapping",
-            "Employee is not active",
-            "SYNC_FROM_DATE missing"
-        }
-
-        reason = (
-            str(e) if str(e) in safe_errors
-            else "Invalid configuration or data"
-        )
+    except ValueError as e:
 
         logger.error(
-            "ATTLOG VALIDATION FAILED; reason=%s",
-            reason
-        )
-
-        return plain_response(
-            "ATTLOG VALIDATION FAILED",
-            503
-        )
-
-        except ValueError as e:
-
-        safe_errors = {
-            "Employee missing or duplicate mapping",
-            "Employee is not active",
-            "SYNC_FROM_DATE missing"
-        }
-
-        reason = (
-            str(e) if str(e) in safe_errors
-            else "Invalid configuration or data"
-        )
-
-        logger.error(
-            "ATTLOG VALIDATION FAILED; reason=%s",
-            reason
+            "ATTLOG VALIDATION FAILED; "
+            "invalid configuration or data"
         )
 
         return plain_response(
@@ -518,9 +455,7 @@ def receive_attendance():
         )
 
     finally:
-
         SYNC_LOCK.release()
-
 
 # ==========================================
 # DEVICE POLLING
