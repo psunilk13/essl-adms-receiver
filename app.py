@@ -177,9 +177,6 @@ def checkin_exists(employee, punch_time):
 
 def create_checkin(employee, punch_time, sn):
 
-    if not ERP_SYNC_ENABLED:
-        raise RuntimeError("Live sync disabled")
-
     data = {
         "employee": employee,
         "time": punch_time,
@@ -187,20 +184,13 @@ def create_checkin(employee, punch_time, sn):
         "skip_auto_attendance": 0
     }
 
-    # Log Type is intentionally omitted.
-    # ERPNext determines IN/OUT using Shift Type.
-
     result = erp_request(
         "/api/resource/Employee%20Checkin",
         method="POST",
         data=data
     )
 
-    if not result.get("data", {}).get("name"):
-        raise RuntimeError("Checkin creation unconfirmed")
-
     return result
-
 
 # ==========================================
 # PARSE ATTENDANCE DATA
@@ -350,6 +340,12 @@ def receive_attendance():
 
         employee_cache = {}
         planned = set()
+        created = 0
+
+        sync_enabled = (
+            os.environ.get("ERP_SYNC_ENABLED", "false")
+            .strip().lower() == "true"
+        )
 
         duplicates = 0
         blocked = 0
@@ -412,21 +408,47 @@ def receive_attendance():
                 continue
 
             planned.add(key)
+            if sync_enabled:
+
+                create_checkin(
+                    employee,
+                    punch_time,
+                    sn
+                )
+
+                created += 1
+
+                logger.info("EMPLOYEE CHECKIN CREATED")
+
+            planned.add(key)
 
         logger.info(
-            "DRY RUN COMPLETE; total=%s; "
-            "would_create=%s; duplicates=%s; "
-            "blocked=%s; unmapped=%s",
+            "SYNC COMPLETE; total=%s; "
+            "created=%s; would_create=%s; "
+            "duplicates=%s; blocked=%s; unmapped=%s",
             len(records),
-            len(planned),
+            created,
+            0 if sync_enabled else len(planned),
             duplicates,
             blocked,
             unmapped
         )
 
+        if not sync_enabled:
+            return plain_response(
+                "DRY RUN - DATA NOT STORED",
+                503
+            )
+
+        if unmapped > 0 or blocked > 0:
+            return plain_response(
+                "PARTIAL SYNC - RECORDS PENDING",
+                503
+            )
+
         return plain_response(
-            "DRY RUN - DATA NOT STORED",
-            503
+            f"OK: {len(records)}",
+            200
         )
 
     except urllib.error.HTTPError as e:
