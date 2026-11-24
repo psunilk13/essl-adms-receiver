@@ -1,13 +1,13 @@
-
 import os
 import logging
 from flask import Flask, request, jsonify, Response
 
 app = Flask(__name__)
+
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("adms")
 
-TEST_MODE = True
+app.config["MAX_CONTENT_LENGTH"] = 2 * 1024 * 1024
 
 
 @app.get("/")
@@ -15,7 +15,7 @@ def home():
     return jsonify({
         "application": "eSSL X2008 ADMS Receiver",
         "status": "running",
-        "mode": "TEST ONLY"
+        "mode": "ADMS CONNECTION TEST"
     })
 
 
@@ -24,51 +24,100 @@ def health():
     return jsonify({"status": "ok"})
 
 
+# ADMS Device Initialization
 @app.get("/iclock/cdata")
 def initialize_device():
+
     sn = request.args.get("SN", "")
 
+    if not sn:
+        return Response(
+            "Missing SN",
+            status=400,
+            mimetype="text/plain"
+        )
+
     logger.info(
-        "ADMS initialization received; serial_present=%s",
-        bool(sn)
+        "ADMS INITIALIZATION RECEIVED; serial_present=True"
     )
 
-    # Safe test response: do not register real devices yet.
+    response = (
+        f"GET OPTION FROM: {sn}\n"
+        "ErrorDelay=60\n"
+        "Delay=30\n"
+        "Realtime=1\n"
+    )
+
     return Response(
-        "TEST RECEIVER - NOT READY FOR DEVICE",
+        response,
         mimetype="text/plain"
     )
 
 
+# Attendance Data Reception
 @app.post("/iclock/cdata")
 def receive_attendance():
+
+    sn = request.args.get("SN", "")
     table = request.args.get("table", "")
     payload = request.get_data(cache=False)
 
     logger.info(
-        "ADMS POST test; table=%s; bytes=%s",
+        "ADMS DATA RECEIVED; serial_present=%s; "
+        "table=%r; bytes=%s",
+        bool(sn),
         table[:32],
         len(payload)
     )
 
-    # Never store or forward attendance in test mode.
+    # Do not acknowledge records until
+    # permanent storage is implemented.
+
     return Response(
-        "TEST ONLY - DATA NOT STORED",
+        "DATA NOT STORED",
         status=503,
         mimetype="text/plain"
     )
 
 
-@app.route("/iclock/getrequest", methods=["GET", "POST"])
+# Device Polling - No Pending Commands
+@app.get("/iclock/getrequest")
 def get_request():
-    return Response("TEST RECEIVER", mimetype="text/plain")
+
+    sn = request.args.get("SN", "")
+
+    logger.info(
+        "ADMS DEVICE POLLING; serial_present=%s",
+        bool(sn)
+    )
+
+    return Response(
+        "OK",
+        mimetype="text/plain"
+    )
 
 
-@app.route("/iclock/devicecmd", methods=["GET", "POST"])
+# Device Command Response
+@app.route(
+    "/iclock/devicecmd",
+    methods=["GET", "POST"]
+)
 def device_command():
-    return Response("TEST RECEIVER", mimetype="text/plain")
+
+    logger.info("ADMS COMMAND RESPONSE RECEIVED")
+
+    return Response(
+        "NOT IMPLEMENTED",
+        status=503,
+        mimetype="text/plain"
+    )
 
 
 if __name__ == "__main__":
+
     port = int(os.environ.get("PORT", 10000))
-    app.run(host="0.0.0.0", port=port)
+
+    app.run(
+        host="0.0.0.0",
+        port=port
+    )
