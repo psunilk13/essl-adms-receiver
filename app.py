@@ -227,6 +227,16 @@ def parse_attendance(payload):
             raise ValueError("Invalid attendance format")
 
         device_id = fields[0].strip()
+        logger.info(
+            "DEVICE ID FORMAT; length=%s; pattern=%s",
+            len(device_id),
+            "".join(
+                "9" if c.isdigit()
+                else "A" if c.isalpha()
+                else c if c in " -_=:" else "?"
+                for c in device_id[:40]
+            )
+        )
 
         if not device_id:
             raise ValueError("Missing biometric user ID")
