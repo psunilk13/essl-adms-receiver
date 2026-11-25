@@ -569,6 +569,7 @@ def receive_attendance():
     # Do not acknowledge unsupported data.
 
     
+    
     if table == "OPERLOG":
         payload = request.get_data(cache=False)
 
@@ -578,30 +579,15 @@ def receive_attendance():
             if line.strip()
         ]
 
-        first_token = (
-            payload.split(None, 1)[0]
-            if payload.strip()
-            else b""
-        )
-
-        if re.fullmatch(rb"[A-Z]{1,20}", first_token):
-            logger.info(
-                "OPERLOG PAYLOAD TYPE: %s",
-                first_token
-            )
-        else:
-            logger.info(
-                "OPERLOG PAYLOAD TYPE: UNKNOWN"
-            )
-
         if lines and all(
-            re.match(rb"^OPLOG(?:\s|$)", line)
+            re.match(rb"^(OPLOG|USER)(?:\s|$)", line)
             for line in lines
         ):
             logger.info(
-                "OPLOG IGNORED; records=%s",
+                "OPERLOG ACKNOWLEDGED; records=%s",
                 len(lines)
             )
+
             return plain_response(f"OK: {len(lines)}")
 
         logger.warning(
@@ -610,6 +596,8 @@ def receive_attendance():
         )
 
         return plain_response("Unsupported OPERLOG", 503)
+
+
 
 
     if table != "ATTLOG":
