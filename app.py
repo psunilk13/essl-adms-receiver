@@ -1,4 +1,9 @@
 import os
+import threading
+import time
+import hmac
+import ipaddress
+from zoneinfo import ZoneInfo
 import re
 import json
 import hashlib
@@ -43,6 +48,18 @@ DUPLICATE_BLOCK_SECONDS = int(os.environ.get("DUPLICATE_BLOCK_SECONDS", "30"))
 if DUPLICATE_BLOCK_SECONDS < 0:
     raise ValueError("DUPLICATE_BLOCK_SECONDS must be non-negative")
 
+RECOVERY_FROM = os.environ.get("RECOVERY_FROM_DATE", "").strip()
+RECOVERY_START = datetime.strptime(RECOVERY_FROM, "%Y-%m-%d %H:%M:%S") if RECOVERY_FROM else None
+if ERP_SYNC_ENABLED and RECOVERY_START is None:
+    raise ValueError("RECOVERY_FROM_DATE required before enabling sync")
+RECOVERY_INTERVAL = max(15, int(os.environ.get("RECOVERY_INTERVAL_SECONDS", "60")))
+FUTURE_SECONDS = max(0, int(os.environ.get("FUTURE_TOLERANCE_SECONDS", "300")))
+DEVICE_TZ = ZoneInfo(os.environ.get("DEVICE_TIMEZONE", "Asia/Kolkata"))
+DEVICE_TOKEN = os.environ.get("DEVICE_TOKEN", "")
+DEVICE_NETWORKS = [ipaddress.ip_network(x.strip()) for x in os.environ.get("DEVICE_ALLOWED_CIDRS", "").split(",") if x.strip()]
+PROCESS_LOCK = threading.Lock()
+WAKE = threading.Event()
+STATE = {"last_recovery": None, "last_error": None}
 BUFFER_PATH = "/api/resource/Biometric%20Punch%20Log"
 
 
@@ -96,12 +113,25 @@ def erp_request(path, method="GET", data=None):
 # DEVICE VALIDATION
 # ==========================================
 
+def allowed_network():
+    if not DEVICE_NETWORKS:
+        return True
+    # Only enable behind a trusted proxy that overwrites this header.
+    try:
+        address = ipaddress.ip_address(request.headers.get("X-Forwarded-For", "").split(",")[-1].strip())
+        return any(address in network for network in DEVICE_NETWORKS)
+    except ValueError:
+        return False
+
+
 def valid_device(sn):
 
     return bool(
         DEVICE_SERIAL
         and sn
-        and sn == DEVICE_SERIAL
+        and hmac.compare_digest(sn, DEVICE_SERIAL)
+        and (not DEVICE_TOKEN or hmac.compare_digest(request.headers.get("X-Device-Token", ""), DEVICE_TOKEN))
+        and allowed_network()
     )
 
 
@@ -126,7 +156,12 @@ def home():
         "status": "running",
         "erp_sync_enabled": ERP_SYNC_ENABLED,
         "sync_start_date": str(SYNC_START_DATE),
-        "duplicate_block_seconds": DUPLICATE_BLOCK_SECONDS
+        "duplicate_block_seconds": DUPLICATE_BLOCK_SECONDS,
+        "version": "2.0",
+        "recovery_from_date": RECOVERY_FROM or None,
+        "recovery_interval_seconds": RECOVERY_INTERVAL,
+        "last_recovery": STATE["last_recovery"],
+        "last_recovery_error": STATE["last_error"]
     })
 
 
@@ -136,6 +171,15 @@ def health():
     return jsonify({
         "status": "ok"
     })
+
+
+@app.get("/ready")
+def ready():
+    try:
+        erp_request(BUFFER_PATH + "?limit_page_length=1&fields=%5B%22name%22%5D")
+        return jsonify({"erp": "reachable"})
+    except Exception:
+        return jsonify({"erp": "unavailable"}), 503
 
 
 # ==========================================
@@ -290,6 +334,9 @@ def store_punch(sn, record):
 
         status = "Blocked"
         remarks = "Before synchronization start time"
+    elif punch_datetime > datetime.now(DEVICE_TZ).replace(tzinfo=None) + timedelta(seconds=FUTURE_SECONDS):
+        status = "Blocked"
+        remarks = "Future timestamp - manual review required"
 
     data = {
         "punch_key": punch_key,
@@ -433,6 +480,14 @@ def process_punch(log):
     name = log["name"]
     device_id = log["device_user_id"]
     punch_time = log["punch_time"]
+
+    if log.get("status") == "Blocked":
+        return "blocked"
+    if RECOVERY_START and datetime.fromisoformat(punch_time) < RECOVERY_START:
+        return "excluded"
+    if datetime.fromisoformat(punch_time) > datetime.now(DEVICE_TZ).replace(tzinfo=None) + timedelta(seconds=FUTURE_SECONDS):
+        update_punch_log(name, {"status": "Blocked", "remarks": "Future timestamp - manual review required"})
+        return "blocked"
 
     # Do not process already completed punches.
 
@@ -639,8 +694,10 @@ def receive_attendance():
 
         buffered = []
 
+        deadline = time.monotonic() + 45
         for record in records:
-
+            if time.monotonic() > deadline:
+                raise TimeoutError("Buffer budget exceeded; retry batch")
             log = store_punch(sn, record)
 
             buffered.append(log)
@@ -663,86 +720,59 @@ def receive_attendance():
             503
         )
 
-    # ======================================
-    # PROCESS BUFFERED PUNCHES
-    # ======================================
+    WAKE.set()
+    logger.info("DEVICE ACKNOWLEDGED; records=%s", len(records))
+    return plain_response(f"OK: {len(records)}")
 
-    counts = {
-        "created": 0,
-        "would_create": 0,
-        "duplicates": 0,
-        "blocked": 0,
-        "unmapped": 0,
-        "failed": 0
-    }
 
-    for log in buffered:
+def recover_once():
+    # ERP is the durable queue; no local cursor is needed after restart.
+    if not ERP_SYNC_ENABLED or RECOVERY_START is None:
+        return
+    with PROCESS_LOCK:
+        counts = {}
+        # Snapshot eligible rows before changing statuses; stable pagination.
+        rows_all = []
+        offset = 0
+        while True:
+            filters = [["status", "in", ["Pending", "Failed", "Unmapped"]],
+                       ["device_serial_number", "=", DEVICE_SERIAL],
+                       ["punch_time", ">=", max(SYNC_START_DATE, RECOVERY_START).strftime("%Y-%m-%d %H:%M:%S")]]
+            params = urllib.parse.urlencode({"filters": json.dumps(filters),
+                "fields": json.dumps(["name", "device_user_id", "device_serial_number", "punch_time", "status", "employee_checkin"]),
+                "order_by": "punch_time asc, name asc", "limit_page_length": 100, "limit_start": offset})
+            rows = erp_request(BUFFER_PATH + "?" + params)["data"]
+            rows_all.extend(rows)
+            if len(rows) < 100:
+                break
+            offset += len(rows)
+        for rows in (rows_all,):
+            for log in rows:
+                try:
+                    result = process_punch(log)
+                except Exception as exc:
+                    result = "failed"
+                    reason = f"{type(exc).__name__}; HTTP {getattr(exc, 'code', '')}"
+                    logger.error("RECOVERY FAILED; %s", reason)
+                    try:
+                        update_punch_log(log["name"], {"status": "Failed", "remarks": reason})
+                    except Exception:
+                        logger.error("FAILED TO UPDATE PUNCH STATUS")
+                counts[result] = counts.get(result, 0) + 1
+        STATE["last_recovery"] = datetime.now(DEVICE_TZ).isoformat()
+        STATE["last_error"] = None
+        logger.info("RECOVERY COMPLETE; %s", counts)
 
+
+def recovery_loop():
+    while True:
         try:
-
-            result = process_punch(log)
-
-            counts[result] += 1
-
-        except Exception as e:
-
-            counts["failed"] += 1
-
-            logger.error(
-                "PUNCH PROCESSING FAILED; "
-                "type=%s; http_status=%s",
-                type(e).__name__,
-                getattr(e, "code", "")
-            )
-
-            try:
-
-                update_punch_log(log["name"], {
-                    "status": "Failed",
-                    "remarks": type(e).__name__
-                })
-
-            except Exception:
-
-                logger.error(
-                    "FAILED TO UPDATE PUNCH STATUS"
-                )
-
-    # ======================================
-    # SYNC SUMMARY
-    # ======================================
-
-    logger.info(
-        "SYNC COMPLETE; total=%s; created=%s; "
-        "would_create=%s; duplicates=%s; "
-        "blocked=%s; unmapped=%s; failed=%s",
-        len(records),
-        counts["created"],
-        counts["would_create"],
-        counts["duplicates"],
-        counts["blocked"],
-        counts["unmapped"],
-        counts["failed"]
-    )
-
-    if counts["failed"]:
-
-        return plain_response(
-            "PROCESSING FAILED",
-            503
-        )
-
-    # Acknowledge only after permanent storage.
-    # Blocked and unmapped records remain in ERP.
-
-    logger.info(
-        "DEVICE ACKNOWLEDGED; records=%s",
-        len(records)
-    )
-
-    return plain_response(
-        f"OK: {len(records)}"
-    )
+            recover_once()
+        except Exception as exc:
+            STATE["last_error"] = type(exc).__name__
+            logger.error("RECOVERY CYCLE FAILED; type=%s; HTTP=%s", type(exc).__name__, getattr(exc, "code", ""))
+        WAKE.wait(RECOVERY_INTERVAL)
+        WAKE.clear()
 
 
 # ==========================================
@@ -788,6 +818,9 @@ def device_command():
 # ==========================================
 # START APPLICATION
 # ==========================================
+
+# Start only after Gunicorn forks: do not use --preload or multiple workers.
+threading.Thread(target=recovery_loop, name="punch-recovery", daemon=True).start()
 
 if __name__ == "__main__":
 
