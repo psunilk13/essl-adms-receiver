@@ -598,7 +598,23 @@ def receive_attendance():
         return plain_response("Unsupported OPERLOG", 503)
 
 
+        if table == "BIODATA":
+        payload = request.get_data(cache=False)
 
+        lines = [
+            line for line in payload.splitlines()
+            if line.strip()
+        ]
+
+        if not lines:
+            return plain_response("Empty BIODATA", 400)
+
+        logger.info(
+            "BIODATA IGNORED; records=%s",
+            len(lines)
+        )
+
+        return plain_response(f"OK: {len(lines)}")
 
     if table != "ATTLOG":
         logger.warning("UNSUPPORTED TABLE; table=%s", table or "(empty)")
