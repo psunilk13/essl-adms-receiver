@@ -1,4 +1,3 @@
-
 import os
 import re
 import json
@@ -33,10 +32,8 @@ ERP_SYNC_ENABLED = (
     .strip().lower() == "true"
 )
 
-SYNC_START_DATE = datetime.strptime(
-    os.environ["SYNC_FROM_DATE"].strip(),
-    "%Y-%m-%d %H:%M:%S"
-)
+SYNC_START_TEXT = os.environ.get("SYNC_FROM_DATE", "").strip()
+SYNC_START_DATE = datetime.strptime(SYNC_START_TEXT, "%Y-%m-%d %H:%M:%S") if SYNC_START_TEXT else datetime(1970, 1, 1)
 
 DEVICE_SERIAL = os.environ.get(
     "ALLOWED_DEVICE_SN", ""
@@ -574,8 +571,17 @@ def receive_attendance():
     if table != "ATTLOG":
 
         if table == "OPERLOG":
-    
             payload = request.get_data(cache=False)
+            lines = [line.strip() for line in payload.splitlines() if line.strip()]
+            # Acknowledge only the OPLOG-only batches observed in diagnosis.
+            if lines and all(re.match(rb"^OPLOG(?:\s|$)", line) for line in lines):
+                logger.info("OPLOG IGNORED; records=%s", len(lines))
+                return plain_response(f"OK: {len(lines)}")
+            logger.warning("UNSUPPORTED OPERLOG; records=%s", len(lines))
+            return plain_response("Unsupported OPERLOG", 503)
+
+        return plain_response("Unsupported table", 503)
+    payload = request.get_data(cache=False)
     
             record_types = {}
     
