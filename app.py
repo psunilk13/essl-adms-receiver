@@ -568,20 +568,49 @@ def receive_attendance():
     # Only accept attendance records.
     # Do not acknowledge unsupported data.
 
+    
     if table == "OPERLOG":
         payload = request.get_data(cache=False)
+
+        lines = [
+            line.strip()
+            for line in payload.splitlines()
+            if line.strip()
+        ]
+
+        first_token = (
+            payload.split(None, 1)[0]
+            if payload.strip()
+            else b""
+        )
+
+        if re.fullmatch(rb"[A-Z]{1,20}", first_token):
             logger.info(
                 "OPERLOG PAYLOAD TYPE: %s",
-                payload.split(None, 1)[0][:40]
-                if payload.strip() else b"EMPTY"
+                first_token
             )
-        lines = [line.strip() for line in payload.splitlines() if line.strip()]
-        # Acknowledge only the OPLOG-only batches observed in diagnosis.
-        if lines and all(re.match(rb"^OPLOG(?:\s|$)", line) for line in lines):
-            logger.info("OPLOG IGNORED; records=%s", len(lines))
+        else:
+            logger.info(
+                "OPERLOG PAYLOAD TYPE: UNKNOWN"
+            )
+
+        if lines and all(
+            re.match(rb"^OPLOG(?:\s|$)", line)
+            for line in lines
+        ):
+            logger.info(
+                "OPLOG IGNORED; records=%s",
+                len(lines)
+            )
             return plain_response(f"OK: {len(lines)}")
-        logger.warning("UNSUPPORTED OPERLOG; records=%s", len(lines))
+
+        logger.warning(
+            "UNSUPPORTED OPERLOG; records=%s",
+            len(lines)
+        )
+
         return plain_response("Unsupported OPERLOG", 503)
+
 
     if table != "ATTLOG":
         logger.warning("UNSUPPORTED TABLE; table=%s", table or "(empty)")
