@@ -150,14 +150,22 @@ def plain_response(message, status=200):
 
 @app.get("/")
 def home():
+    try:
+        checkpoint = get_sync_checkpoint()
+        checkpoint_error = None
+    except Exception as exc:
+        checkpoint = {}
+        checkpoint_error = type(exc).__name__
 
     return jsonify({
+        "checkpoint": checkpoint,
+        "checkpoint_error": checkpoint_error,
         "application": "eSSL X2008 ADMS Receiver",
         "status": "running",
         "erp_sync_enabled": ERP_SYNC_ENABLED,
         "sync_start_date": str(SYNC_START_DATE),
         "duplicate_block_seconds": DUPLICATE_BLOCK_SECONDS,
-        "version": "2.0",
+        "version": "2.1",
         "recovery_from_date": RECOVERY_FROM or None,
         "recovery_interval_seconds": RECOVERY_INTERVAL,
         "last_recovery": STATE["last_recovery"],
@@ -491,10 +499,7 @@ def process_punch(log):
 
     # Do not process already completed punches.
 
-    if (
-        log.get("status") in ("Processed", "Duplicate")
-        and log.get("employee_checkin")
-    ):
+    if log.get("status") in ("Processed", "Duplicate"):
         return "duplicates"
 
     punch_datetime = datetime.strptime(
@@ -725,6 +730,28 @@ def receive_attendance():
     return plain_response(f"OK: {len(records)}")
 
 
+def get_sync_checkpoint():
+    # Read durable state from ERP, never from a local cursor.
+    # Latest inserted row and greatest punch time can differ on delayed uploads.
+    base = [["device_serial_number", "=", DEVICE_SERIAL]]
+    def latest(filters, order):
+        params = urllib.parse.urlencode({
+            "filters": json.dumps(base + filters),
+            "fields": json.dumps(["punch_time", "creation"]),
+            "order_by": order,
+            "limit_page_length": 1
+        })
+        rows = erp_request(BUFFER_PATH + "?" + params)["data"]
+        return rows[0] if rows else {}
+    received = latest([], "creation desc, name desc")
+    processed = latest([["status", "=", "Processed"]], "punch_time desc, name desc")
+    return {
+        "last_received_punch_time": received.get("punch_time"),
+        "last_received_record_creation": received.get("creation"),
+        "last_processed_punch_time": processed.get("punch_time")
+    }
+
+
 def recover_once():
     # ERP is the durable queue; no local cursor is needed after restart.
     if not ERP_SYNC_ENABLED or RECOVERY_START is None:
@@ -765,8 +792,15 @@ def recover_once():
 
 
 def recovery_loop():
+    startup = True
     while True:
         try:
+            if startup:
+                try:
+                    logger.info("STARTUP CHECKPOINT; %s", get_sync_checkpoint())
+                    startup = False
+                except Exception as exc:
+                    logger.warning("CHECKPOINT UNAVAILABLE; %s", type(exc).__name__)
             recover_once()
         except Exception as exc:
             STATE["last_error"] = type(exc).__name__
