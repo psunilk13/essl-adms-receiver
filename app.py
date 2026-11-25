@@ -570,6 +570,11 @@ def receive_attendance():
 
     if table == "OPERLOG":
         payload = request.get_data(cache=False)
+            logger.info(
+                "OPERLOG PAYLOAD TYPE: %s",
+                payload.split(None, 1)[0][:40]
+                if payload.strip() else b"EMPTY"
+            )
         lines = [line.strip() for line in payload.splitlines() if line.strip()]
         # Acknowledge only the OPLOG-only batches observed in diagnosis.
         if lines and all(re.match(rb"^OPLOG(?:\s|$)", line) for line in lines):
