@@ -7,7 +7,7 @@ import urllib.request
 import urllib.error
 import urllib.parse
 
-from datetime import datetime
+from datetime import datetime, timedelta
 from flask import Flask, request, jsonify, Response
 
 
@@ -38,6 +38,10 @@ SYNC_START_DATE = datetime.strptime(SYNC_START_TEXT, "%Y-%m-%d %H:%M:%S") if SYN
 DEVICE_SERIAL = os.environ.get(
     "ALLOWED_DEVICE_SN", ""
 ).strip()
+
+DUPLICATE_BLOCK_SECONDS = int(os.environ.get("DUPLICATE_BLOCK_SECONDS", "30"))
+if DUPLICATE_BLOCK_SECONDS < 0:
+    raise ValueError("DUPLICATE_BLOCK_SECONDS must be non-negative")
 
 BUFFER_PATH = "/api/resource/Biometric%20Punch%20Log"
 
@@ -121,7 +125,8 @@ def home():
         "application": "eSSL X2008 ADMS Receiver",
         "status": "running",
         "erp_sync_enabled": ERP_SYNC_ENABLED,
-        "sync_start_date": str(SYNC_START_DATE)
+        "sync_start_date": str(SYNC_START_DATE),
+        "duplicate_block_seconds": DUPLICATE_BLOCK_SECONDS
     })
 
 
@@ -359,6 +364,30 @@ def checkin_exists(employee, punch_time):
     return None
 
 
+def nearby_checkin(employee, punch_time):
+    # Exact matches are handled separately, including POST recovery.
+    if DUPLICATE_BLOCK_SECONDS == 0:
+        return None
+
+    moment = datetime.strptime(punch_time, "%Y-%m-%d %H:%M:%S")
+    window = timedelta(seconds=DUPLICATE_BLOCK_SECONDS)
+    lower = (moment - window).strftime("%Y-%m-%d %H:%M:%S")
+    upper = (moment + window).strftime("%Y-%m-%d %H:%M:%S")
+    params = urllib.parse.urlencode({
+        "filters": json.dumps([
+            ["employee", "=", employee],
+            ["time", ">", lower],
+            ["time", "<", upper]
+        ]),
+        "fields": json.dumps(["name", "time"]),
+        "order_by": "time asc",
+        "limit_page_length": 1
+    })
+    result = erp_request("/api/resource/Employee%20Checkin?" + params)
+    records = result.get("data", [])
+    return records[0]["name"] if records else None
+
+
 # ==========================================
 # CREATE EMPLOYEE CHECKIN
 # ==========================================
@@ -464,13 +493,18 @@ def process_punch(log):
         punch_time
     )
 
+    reason = "Employee Checkin already exists"
+    if not existing:
+        existing = nearby_checkin(employee, punch_time)
+        reason = f"Employee Checkin within {DUPLICATE_BLOCK_SECONDS} seconds"
+
     if existing:
 
         update_punch_log(name, {
             "employee": employee,
             "status": "Duplicate",
             "employee_checkin": existing,
-            "remarks": "Employee Checkin already exists"
+            "remarks": reason
         })
 
         return "duplicates"
