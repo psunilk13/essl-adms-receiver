@@ -574,6 +574,11 @@ def receive_attendance():
         payload = request.get_data(cache=False)
 
         lines = [
+     
+    if table == "OPERLOG":
+        payload = request.get_data(cache=False)
+
+        lines = [
             line.strip()
             for line in payload.splitlines()
             if line.strip()
@@ -587,7 +592,6 @@ def receive_attendance():
                 "OPERLOG ACKNOWLEDGED; records=%s",
                 len(lines)
             )
-
             return plain_response(f"OK: {len(lines)}")
 
         logger.warning(
@@ -597,8 +601,7 @@ def receive_attendance():
 
         return plain_response("Unsupported OPERLOG", 503)
 
-
-        if table == "BIODATA":
+    if table == "BIODATA":
         payload = request.get_data(cache=False)
 
         lines = [
@@ -617,10 +620,15 @@ def receive_attendance():
         return plain_response(f"OK: {len(lines)}")
 
     if table != "ATTLOG":
-        logger.warning("UNSUPPORTED TABLE; table=%s", table or "(empty)")
+        logger.warning(
+            "UNSUPPORTED TABLE; table=%s",
+            table or "(empty)"
+        )
+
         return plain_response("Unsupported table", 503)
 
     payload = request.get_data(cache=False)
+
     # ======================================
     # PERMANENTLY STORE ATTENDANCE
     # ======================================
