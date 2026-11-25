@@ -568,60 +568,21 @@ def receive_attendance():
     # Only accept attendance records.
     # Do not acknowledge unsupported data.
 
+    if table == "OPERLOG":
+        payload = request.get_data(cache=False)
+        lines = [line.strip() for line in payload.splitlines() if line.strip()]
+        # Acknowledge only the OPLOG-only batches observed in diagnosis.
+        if lines and all(re.match(rb"^OPLOG(?:\s|$)", line) for line in lines):
+            logger.info("OPLOG IGNORED; records=%s", len(lines))
+            return plain_response(f"OK: {len(lines)}")
+        logger.warning("UNSUPPORTED OPERLOG; records=%s", len(lines))
+        return plain_response("Unsupported OPERLOG", 503)
+
     if table != "ATTLOG":
-
-        if table == "OPERLOG":
-            payload = request.get_data(cache=False)
-            lines = [line.strip() for line in payload.splitlines() if line.strip()]
-            # Acknowledge only the OPLOG-only batches observed in diagnosis.
-            if lines and all(re.match(rb"^OPLOG(?:\s|$)", line) for line in lines):
-                logger.info("OPLOG IGNORED; records=%s", len(lines))
-                return plain_response(f"OK: {len(lines)}")
-            logger.warning("UNSUPPORTED OPERLOG; records=%s", len(lines))
-            return plain_response("Unsupported OPERLOG", 503)
-
+        logger.warning("UNSUPPORTED TABLE; table=%s", table or "(empty)")
         return plain_response("Unsupported table", 503)
-    payload = request.get_data(cache=False)
-    
-            record_types = {}
-    
-            for line in payload.splitlines():
-    
-                match = re.match(
-                    rb"^([A-Za-z]{1,30})(?:\s|$)",
-                    line
-                )
-    
-                record_type = (
-                    match.group(1).decode("ascii").upper()
-                    if match else "UNKNOWN"
-                )
-    
-                if record_type not in (
-                    "OPLOG", "USER", "FP", "FACE",
-                    "BIODATA", "BIOPHOTO"
-                ):
-                    record_type = "OTHER"
-    
-                record_types[record_type] = (
-                    record_types.get(record_type, 0) + 1
-                )
-    
-            logger.info(
-                "OPERLOG TYPES: %s",
-                record_types
-            )
-    
-            return plain_response(
-                "OPERLOG NOT STORED", 503
-            )
-    
-        return plain_response(
-            "Unsupported table", 503
-        )
 
     payload = request.get_data(cache=False)
-
     # ======================================
     # PERMANENTLY STORE ATTENDANCE
     # ======================================
