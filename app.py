@@ -568,67 +568,28 @@ def receive_attendance():
     # Only accept attendance records.
     # Do not acknowledge unsupported data.
 
-    
-    
     if table == "OPERLOG":
         payload = request.get_data(cache=False)
-
-        lines = [
-     
-    if table == "OPERLOG":
-        payload = request.get_data(cache=False)
-
-        lines = [
-            line.strip()
-            for line in payload.splitlines()
-            if line.strip()
-        ]
-
-        if lines and all(
-            re.match(rb"^(OPLOG|USER)(?:\s|$)", line)
-            for line in lines
-        ):
-            logger.info(
-                "OPERLOG ACKNOWLEDGED; records=%s",
-                len(lines)
-            )
+        lines = [line.strip() for line in payload.splitlines() if line.strip()]
+        if lines and all(re.match(rb"^(OPLOG|USER)(?:\s|$)", line) for line in lines):
+            logger.info("OPERLOG ACKNOWLEDGED; records=%s", len(lines))
             return plain_response(f"OK: {len(lines)}")
-
-        logger.warning(
-            "UNSUPPORTED OPERLOG; records=%s",
-            len(lines)
-        )
-
+        logger.warning("UNSUPPORTED OPERLOG; records=%s", len(lines))
         return plain_response("Unsupported OPERLOG", 503)
 
     if table == "BIODATA":
         payload = request.get_data(cache=False)
-
-        lines = [
-            line for line in payload.splitlines()
-            if line.strip()
-        ]
-
+        lines = [line for line in payload.splitlines() if line.strip()]
         if not lines:
             return plain_response("Empty BIODATA", 400)
-
-        logger.info(
-            "BIODATA IGNORED; records=%s",
-            len(lines)
-        )
-
+        logger.info("BIODATA IGNORED; records=%s", len(lines))
         return plain_response(f"OK: {len(lines)}")
 
     if table != "ATTLOG":
-        logger.warning(
-            "UNSUPPORTED TABLE; table=%s",
-            table or "(empty)"
-        )
-
+        logger.warning("UNSUPPORTED TABLE; table=%s", table or "(empty)")
         return plain_response("Unsupported table", 503)
 
     payload = request.get_data(cache=False)
-
     # ======================================
     # PERMANENTLY STORE ATTENDANCE
     # ======================================
