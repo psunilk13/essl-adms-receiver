@@ -38,7 +38,7 @@ ERP_SYNC_ENABLED = (
 )
 
 SYNC_START_TEXT = os.environ.get("SYNC_FROM_DATE", "").strip()
-SYNC_START_DATE = datetime.strptime(SYNC_START_TEXT, "%Y-%m-%d %H:%M:%S") if SYNC_START_TEXT else datetime(1970, 1, 1)
+SYNC_START_DATE = max(datetime(2026, 11, 26), datetime.strptime(SYNC_START_TEXT, "%Y-%m-%d %H:%M:%S") if SYNC_START_TEXT else datetime(2026, 11, 26))
 
 DEVICE_SERIAL = os.environ.get(
     "ALLOWED_DEVICE_SN", ""
@@ -171,7 +171,7 @@ def home():
         "erp_sync_enabled": ERP_SYNC_ENABLED,
         "sync_start_date": str(SYNC_START_DATE),
         "duplicate_block_seconds": DUPLICATE_BLOCK_SECONDS,
-        "version": "2.2",
+        "version": "2.3",
         "recovery_from_date": RECOVERY_FROM or None,
         "recovery_interval_seconds": RECOVERY_INTERVAL,
         "last_recovery": STATE["last_recovery"],
@@ -453,12 +453,35 @@ def nearby_checkin(employee, punch_time):
 # CREATE EMPLOYEE CHECKIN
 # ==========================================
 
+def next_log_type(employee, punch_time):
+    day_start = punch_time[:10] + " 00:00:00"
+    params = urllib.parse.urlencode({
+        "filters": json.dumps([
+            ["employee", "=", employee],
+            ["time", ">=", day_start],
+            ["time", "<", punch_time]
+        ]),
+        "fields": json.dumps(["name", "time", "log_type"]),
+        "order_by": "time desc, creation desc",
+        "limit_page_length": 1
+    })
+    rows = erp_request("/api/resource/Employee%20Checkin?" + params)["data"]
+    if not rows:
+        return "IN"
+    previous = rows[0].get("log_type")
+    if previous not in ("IN", "OUT"):
+        raise ValueError("Previous checkin has no valid log type")
+    return "OUT" if previous == "IN" else "IN"
+
+
 def create_checkin(employee, punch_time, sn):
+    log_type = next_log_type(employee, punch_time)
 
     data = {
         "employee": employee,
         "time": punch_time,
         "device_id": sn,
+        "log_type": log_type,
         "skip_auto_attendance": 0
     }
 
@@ -470,7 +493,10 @@ def create_checkin(employee, punch_time, sn):
             data=data
         )
 
-        return result["data"]["name"]
+        saved = result["data"]
+        if saved.get("log_type") != log_type:
+            logger.warning("ERP LOG TYPE MISMATCH; expected=%s actual=%s", log_type, saved.get("log_type"))
+        return saved["name"]
 
     except Exception:
 
