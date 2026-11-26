@@ -59,7 +59,9 @@ DEVICE_TOKEN = os.environ.get("DEVICE_TOKEN", "")
 DEVICE_NETWORKS = [ipaddress.ip_network(x.strip()) for x in os.environ.get("DEVICE_ALLOWED_CIDRS", "").split(",") if x.strip()]
 PROCESS_LOCK = threading.Lock()
 WAKE = threading.Event()
-STATE = {"last_recovery": None, "last_error": None}
+STATE = {"last_recovery": None, "last_error": None, "last_started": None, "last_progress": None, "counts": {}}
+RECOVERY_THREAD = None
+START_LOCK = threading.Lock()
 BUFFER_PATH = "/api/resource/Biometric%20Punch%20Log"
 
 
@@ -158,6 +160,10 @@ def home():
         checkpoint_error = type(exc).__name__
 
     return jsonify({
+        "recovery_thread_alive": bool(RECOVERY_THREAD and RECOVERY_THREAD.is_alive()),
+        "last_recovery_started": STATE["last_started"],
+        "last_recovery_progress": STATE["last_progress"],
+        "last_recovery_counts": STATE["counts"],
         "checkpoint": checkpoint,
         "checkpoint_error": checkpoint_error,
         "application": "eSSL X2008 ADMS Receiver",
@@ -165,7 +171,7 @@ def home():
         "erp_sync_enabled": ERP_SYNC_ENABLED,
         "sync_start_date": str(SYNC_START_DATE),
         "duplicate_block_seconds": DUPLICATE_BLOCK_SECONDS,
-        "version": "2.1",
+        "version": "2.2",
         "recovery_from_date": RECOVERY_FROM or None,
         "recovery_interval_seconds": RECOVERY_INTERVAL,
         "last_recovery": STATE["last_recovery"],
@@ -489,7 +495,7 @@ def process_punch(log):
     device_id = log["device_user_id"]
     punch_time = log["punch_time"]
 
-    if log.get("status") == "Blocked":
+    if log.get("status") == "Blocked" and log.get("remarks") != "Before synchronization start time":
         return "blocked"
     if RECOVERY_START and datetime.fromisoformat(punch_time) < RECOVERY_START:
         return "excluded"
@@ -757,26 +763,35 @@ def recover_once():
     if not ERP_SYNC_ENABLED or RECOVERY_START is None:
         return
     with PROCESS_LOCK:
+        STATE["last_started"] = datetime.now(DEVICE_TZ).isoformat()
         counts = {}
-        # Snapshot eligible rows before changing statuses; stable pagination.
+        STATE["counts"] = counts
+        # Fetch two disjoint queues, including only old-cutoff blocked rows.
+        # Snapshot before changing statuses; process oldest first across both.
         rows_all = []
-        offset = 0
-        while True:
-            filters = [["status", "in", ["Pending", "Failed", "Unmapped"]],
-                       ["device_serial_number", "=", DEVICE_SERIAL],
-                       ["punch_time", ">=", max(SYNC_START_DATE, RECOVERY_START).strftime("%Y-%m-%d %H:%M:%S")]]
-            params = urllib.parse.urlencode({"filters": json.dumps(filters),
-                "fields": json.dumps(["name", "device_user_id", "device_serial_number", "punch_time", "status", "employee_checkin"]),
-                "order_by": "punch_time asc, name asc", "limit_page_length": 100, "limit_start": offset})
-            rows = erp_request(BUFFER_PATH + "?" + params)["data"]
-            rows_all.extend(rows)
-            if len(rows) < 100:
-                break
-            offset += len(rows)
+        base = [["device_serial_number", "=", DEVICE_SERIAL],
+                ["punch_time", ">=", max(SYNC_START_DATE, RECOVERY_START).strftime("%Y-%m-%d %H:%M:%S")]]
+        for extra in ([ ["status", "in", ["Pending", "Failed", "Unmapped"]] ],
+                      [["status", "=", "Blocked"], ["remarks", "=", "Before synchronization start time"]]):
+            offset = 0
+            while True:
+                params = urllib.parse.urlencode({"filters": json.dumps(base + extra),
+                    "fields": json.dumps(["name", "device_user_id", "device_serial_number", "punch_time", "status", "employee_checkin", "remarks"]),
+                    "order_by": "punch_time asc, name asc", "limit_page_length": 100, "limit_start": offset})
+                rows = erp_request(BUFFER_PATH + "?" + params)["data"]
+                rows_all.extend(rows)
+                if len(rows) < 100:
+                    break
+                offset += len(rows)
+        rows_all.sort(key=lambda row: (row["punch_time"], row["name"]))
         for rows in (rows_all,):
             for log in rows:
                 try:
-                    result = process_punch(log)
+                    # Refresh status in case an administrator changed it.
+                    current = get_punch_log(log["name"])
+                    if not current:
+                        continue
+                    result = process_punch(current)
                 except Exception as exc:
                     result = "failed"
                     reason = f"{type(exc).__name__}; HTTP {getattr(exc, 'code', '')}"
@@ -786,8 +801,9 @@ def recover_once():
                     except Exception:
                         logger.error("FAILED TO UPDATE PUNCH STATUS")
                 counts[result] = counts.get(result, 0) + 1
+                STATE["last_progress"] = datetime.now(DEVICE_TZ).isoformat()
         STATE["last_recovery"] = datetime.now(DEVICE_TZ).isoformat()
-        STATE["last_error"] = None
+        STATE["last_error"] = "Individual punch failures" if counts.get("failed") else None
         logger.info("RECOVERY COMPLETE; %s", counts)
 
 
@@ -854,7 +870,20 @@ def device_command():
 # ==========================================
 
 # Start only after Gunicorn forks: do not use --preload or multiple workers.
-threading.Thread(target=recovery_loop, name="punch-recovery", daemon=True).start()
+def ensure_recovery_thread():
+    global RECOVERY_THREAD
+    if not ERP_SYNC_ENABLED:
+        return
+    with START_LOCK:
+        if RECOVERY_THREAD is None or not RECOVERY_THREAD.is_alive():
+            RECOVERY_THREAD = threading.Thread(target=recovery_loop, name="punch-recovery", daemon=True)
+            RECOVERY_THREAD.start()
+
+@app.before_request
+def ensure_worker_recovery():
+    ensure_recovery_thread()
+
+ensure_recovery_thread()
 
 if __name__ == "__main__":
 
