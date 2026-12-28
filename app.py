@@ -110,8 +110,14 @@ def erp_request(path, method="GET", data=None):
             failure = json.loads(raw)
         except (ValueError, TypeError):
             failure = {}
+        raw_messages = failure.get("_server_messages", [])
+        if isinstance(raw_messages, str):
+            try:
+                raw_messages = json.loads(raw_messages)
+            except ValueError:
+                raw_messages = []
         messages = []
-        for item in failure.get("_server_messages", []):
+        for item in raw_messages:
             try:
                 messages.append(json.loads(item).get("message", ""))
             except (ValueError, TypeError):
