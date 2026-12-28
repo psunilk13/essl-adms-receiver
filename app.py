@@ -50,6 +50,15 @@ DEVICE_NETWORKS = [ipaddress.ip_network(x.strip()) for x in os.environ.get("DEVI
 PROCESS_LOCK = threading.Lock()
 CHECKIN_PATH = "/api/resource/Employee%20Checkin"
 
+
+class RefuseAPIRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        # Never convert an authenticated attendance POST into a GET.
+        return None
+
+
+ERP_OPENER = urllib.request.build_opener(RefuseAPIRedirect)
+
 # ==========================================
 # ERP API REQUEST
 # ==========================================
@@ -87,10 +96,15 @@ def erp_request(path, method="GET", data=None):
     )
 
     try:
-        with urllib.request.urlopen(req, timeout=10) as res:
+        with ERP_OPENER.open(req, timeout=10) as res:
             return json.loads(res.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
         # Log a fixed category only, never tokens or attendance data.
+        if 300 <= exc.code < 400:
+            target = urllib.parse.urlsplit(exc.headers.get("Location", ""))
+            logger.error("ERP REDIRECT BLOCKED; status=%s; target_host=%s; target_path=%s",
+                         exc.code, target.hostname or "(relative)", target.path or "/")
+            raise
         body = exc.read(8192).decode("utf-8", errors="replace").lower()
         categories = {
             "adms integration access required": "integration_role_missing",
