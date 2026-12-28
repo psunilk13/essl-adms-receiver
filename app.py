@@ -172,8 +172,7 @@ def health():
 @app.get("/ready")
 def ready():
     try:
-        identity = erp_request("/api/method/frappe.auth.get_logged_user")
-        logger.info("ERP API USER; user=%s", identity.get("message", "unknown"))
+        erp_request(CHECKIN_PATH + "?limit_page_length=1&fields=%5B%22name%22%5D")
         return jsonify({"erp": "reachable"})
     except Exception:
         return jsonify({"erp": "unavailable"}), 503
