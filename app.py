@@ -94,6 +94,8 @@ def erp_request(path, method="GET", data=None):
         body = exc.read(8192).decode("utf-8", errors="replace").lower()
         categories = {
             "adms integration access required": "integration_role_missing",
+            "adms requires post": "wrong_http_method",
+            "adms integration role missing for authenticated user": "integration_role_missing",
             "invalid attendance batch": "invalid_batch",
             "latest employee checkin needs a valid log type": "invalid_prior_log_type",
             "employee checkin direction was overridden": "direction_overridden",
