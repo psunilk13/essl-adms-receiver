@@ -141,8 +141,10 @@ def erp_request(path, method="GET", data=None):
         }
         category = next((label for phrase, label in categories.items()
                          if phrase in error_text), "unclassified_erp_error")
-        logger.error("ERP REQUEST REJECTED; http_status=%s; category=%s; exc_type=%s",
-                     exc.code, category, error_type)
+        observed = re.search(r"observed ([a-z]{1,12})", error_text)
+        logger.error("ERP REQUEST REJECTED; http_status=%s; category=%s; exc_type=%s; observed_method=%s",
+                     exc.code, category, error_type,
+                     observed.group(1) if observed else "unknown")
         raise
 
 
