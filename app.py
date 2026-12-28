@@ -105,7 +105,21 @@ def erp_request(path, method="GET", data=None):
             logger.error("ERP REDIRECT BLOCKED; status=%s; target_host=%s; target_path=%s",
                          exc.code, target.hostname or "(relative)", target.path or "/")
             raise
-        body = exc.read(8192).decode("utf-8", errors="replace").lower()
+        raw = exc.read(8192).decode("utf-8", errors="replace")
+        try:
+            failure = json.loads(raw)
+        except (ValueError, TypeError):
+            failure = {}
+        messages = []
+        for item in failure.get("_server_messages", []):
+            try:
+                messages.append(json.loads(item).get("message", ""))
+            except (ValueError, TypeError):
+                pass
+        # The traceback includes the script source; classifying its text
+        # produces false positives. Use only actual Frappe messages.
+        error_text = " ".join(messages).lower()
+        error_type = re.sub(r"[^A-Za-z0-9_.]", "", str(failure.get("exc_type", "unknown")))[:80]
         categories = {
             "adms integration access required": "integration_role_missing",
             "adms requires post": "wrong_http_method",
@@ -120,9 +134,9 @@ def erp_request(path, method="GET", data=None):
             "safeexec": "server_script_restriction",
         }
         category = next((label for phrase, label in categories.items()
-                         if phrase in body), "unclassified_erp_error")
-        logger.error("ERP REQUEST REJECTED; http_status=%s; category=%s",
-                     exc.code, category)
+                         if phrase in error_text), "unclassified_erp_error")
+        logger.error("ERP REQUEST REJECTED; http_status=%s; category=%s; exc_type=%s",
+                     exc.code, category, error_type)
         raise
 
 
