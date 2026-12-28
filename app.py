@@ -274,13 +274,17 @@ def parse_attendance(payload):
 def sync_batch(sn, records):
     ceiling = datetime.now(DEVICE_TZ).replace(tzinfo=None) + timedelta(seconds=FUTURE_SECONDS)
     eligible = [r for r in records if SYNC_START_DATE <= datetime.fromisoformat(r["punch_time"]) <= ceiling]
+    created = 0
     for offset in range(0, len(eligible), 100):
         chunk = eligible[offset:offset + 100]
         response = erp_request("/api/method/adms_ingest_checkins", method="POST",
                                data={"serial": sn, "punches": chunk})
-        if response.get("message", {}).get("handled") != len(chunk):
+        result = response.get("message", {})
+        if result.get("handled") != len(chunk):
             raise ValueError("Incomplete ERP acknowledgement")
-    return {"handled": len(eligible), "outside_cutoff": len(records) - len(eligible)}
+        created += int(result.get("created", 0))
+    return {"handled": len(eligible), "created": created,
+            "outside_cutoff": len(records) - len(eligible)}
 
 
 # ==========================================
