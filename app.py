@@ -7,6 +7,7 @@ import re
 import json
 import logging
 import urllib.request
+import urllib.error
 import urllib.parse
 
 from datetime import datetime, timedelta
@@ -85,14 +86,28 @@ def erp_request(path, method="GET", data=None):
         method=method
     )
 
-    with urllib.request.urlopen(
-        req,
-        timeout=10
-    ) as res:
-
-        return json.loads(
-            res.read().decode("utf-8")
-        )
+    try:
+        with urllib.request.urlopen(req, timeout=10) as res:
+            return json.loads(res.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        # Log a fixed category only, never tokens or attendance data.
+        body = exc.read(8192).decode("utf-8", errors="replace").lower()
+        categories = {
+            "adms integration access required": "integration_role_missing",
+            "invalid attendance batch": "invalid_batch",
+            "latest employee checkin needs a valid log type": "invalid_prior_log_type",
+            "employee checkin direction was overridden": "direction_overridden",
+            "duplicate employee checkin": "duplicate_checkin",
+            "not permitted": "permission_denied",
+            "permissionerror": "permission_denied",
+            "syntaxerror": "server_script_syntax",
+            "safeexec": "server_script_restriction",
+        }
+        category = next((label for phrase, label in categories.items()
+                         if phrase in body), "unclassified_erp_error")
+        logger.error("ERP REQUEST REJECTED; http_status=%s; category=%s",
+                     exc.code, category)
+        raise
 
 
 # ==========================================
