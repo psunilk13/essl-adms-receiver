@@ -1,6 +1,8 @@
 import os
 import threading
 import hmac
+import hashlib
+import time
 import ipaddress
 from zoneinfo import ZoneInfo
 import re
@@ -48,6 +50,7 @@ DEVICE_TZ = ZoneInfo(os.environ.get("DEVICE_TIMEZONE", "Asia/Kolkata"))
 DEVICE_TOKEN = os.environ.get("DEVICE_TOKEN", "")
 DEVICE_NETWORKS = [ipaddress.ip_network(x.strip()) for x in os.environ.get("DEVICE_ALLOWED_CIDRS", "").split(",") if x.strip()]
 PROCESS_LOCK = threading.Lock()
+ACKNOWLEDGED_BATCHES = {}  # SHA-256 digest -> monotonic time; bounded per worker
 CHECKIN_PATH = "/api/resource/Employee%20Checkin"
 
 
@@ -363,17 +366,26 @@ def receive_attendance():
         logger.warning("UNSUPPORTED TABLE; table=%s", table or "(empty)")
         return plain_response("Unsupported table", 503)
 
+    payload = request.get_data(cache=False)
     try:
-        records = parse_attendance(request.get_data(cache=False))
+        records = parse_attendance(payload)
     except ValueError:
         return plain_response("Invalid attendance batch", 400)
 
     if not ERP_SYNC_ENABLED:
         return plain_response("ERP sync disabled", 503)
 
+    digest = hashlib.sha256(sn.encode("utf-8") + b"\0" + payload).digest()
     try:
         with PROCESS_LOCK:
+            now = time.monotonic()
+            if now - ACKNOWLEDGED_BATCHES.get(digest, -86400) < 86400:
+                return plain_response(f"OK: {len(records)}")
             counts = sync_batch(sn, records)
+            if len(ACKNOWLEDGED_BATCHES) >= 4096:
+                oldest = min(ACKNOWLEDGED_BATCHES, key=ACKNOWLEDGED_BATCHES.get)
+                del ACKNOWLEDGED_BATCHES[oldest]
+            ACKNOWLEDGED_BATCHES[digest] = now
     except Exception as exc:
         logger.error("ATTLOG SYNC FAILED; type=%s; http_status=%s",
                      type(exc).__name__, getattr(exc, "code", ""))
